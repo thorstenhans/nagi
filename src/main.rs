@@ -12,8 +12,8 @@ use nagi::ui::prefs::{
     self, Narrow, ResetWidth, ToggleFocus, ToggleStatusBar, Widen, ZoomIn, ZoomOut, ZoomReset,
 };
 use nagi::ui::window::{
-    self, ChooseFont, CloseWindow, Contents, FindNext, FindPrevious, NewWindow, Open, Quit, Save,
-    SaveAs, ShowFind, ShowReplace, ShowShortcuts, ToggleFullScreen,
+    self, ChooseFont, CloseWindow, Contents, ExportPdf, FindNext, FindPrevious, NewWindow, Open,
+    Quit, Save, SaveAs, ShowFind, ShowReplace, ShowShortcuts, ToggleFullScreen,
 };
 
 const FONTS: [&[u8]; 4] = [
@@ -88,6 +88,7 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Save", Save),
                     MenuItem::action("Save As…", SaveAs),
+                    MenuItem::action("Export as PDF…", ExportPdf),
                     MenuItem::separator(),
                     MenuItem::action("Close Window", CloseWindow),
                 ]),

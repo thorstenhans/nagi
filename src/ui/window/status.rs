@@ -81,6 +81,9 @@ impl DocumentWindow {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.toggle_fonts(window, cx)),
                     ))
+                    .when_some(self.notice.clone(), |bar, notice| {
+                        bar.child(div().opacity(0.8).child(notice))
+                    })
                     .when(manual, |bar| {
                         bar.child(div().opacity(0.6).child("auto-save off until you save"))
                     }),

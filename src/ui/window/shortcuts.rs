@@ -6,9 +6,10 @@ use super::DocumentWindow;
 use crate::theme;
 use crate::ui::field::Dismiss;
 
-const SHORTCUTS: [(&str, &str); 24] = [
+const SHORTCUTS: [(&str, &str); 25] = [
     ("Save / Save as", "⌘S / ⇧⌘S"),
     ("Open", "⌘O"),
+    ("Export as PDF", "⇧⌘E"),
     ("New window", "⌘N"),
     ("Close window / Quit", "⌘W / ⌘Q"),
     ("Undo / Redo", "⌘Z / ⇧⌘Z"),

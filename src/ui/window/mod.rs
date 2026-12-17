@@ -1,6 +1,7 @@
 //! A window and the file behind it: saving, the questions it asks, and the
 //! recovery snapshot.
 
+mod export;
 mod find;
 mod fonts;
 mod shortcuts;
@@ -40,7 +41,8 @@ actions!(
         FindPrevious,
         ChooseFont,
         ToggleFullScreen,
-        ShowShortcuts
+        ShowShortcuts,
+        ExportPdf
     ]
 );
 
@@ -110,6 +112,9 @@ pub struct DocumentWindow {
     find: Find,
     fonts: Fonts,
     shortcuts_open: bool,
+    exporting: bool,
+    /// Something to say in the status bar.
+    notice: Option<String>,
     sheet_focus: FocusHandle,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -130,6 +135,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-shift-/", ShowShortcuts, None),
         KeyBinding::new("cmd-?", ShowShortcuts, None),
+        KeyBinding::new("cmd-shift-e", ExportPdf, None),
         KeyBinding::new("escape", Dismiss, Some("Sheet")),
     ]);
     cx.on_action(|_: &NewWindow, cx| open_window(Contents::default(), cx));
@@ -290,6 +296,8 @@ impl DocumentWindow {
             find,
             fonts,
             shortcuts_open: false,
+            exporting: false,
+            notice: None,
             sheet_focus: cx.focus_handle(),
             _poll: poll,
             _subscriptions: vec![edits, quitting, queried, filtered, moved],
@@ -716,6 +724,7 @@ impl Render for DocumentWindow {
             .on_action(
                 cx.listener(|this, _: &CloseWindow, window, cx| this.close_command(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ExportPdf, window, cx| this.export_pdf(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowFind, window, cx| this.open_find(false, window, cx)),
             )

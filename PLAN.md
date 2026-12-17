@@ -213,11 +213,12 @@ With the bar hidden, unsaved changes still show as the dot in the window's close
 
 - The Markdown becomes HTML (`pulldown-cmark`: headings, lists, task lists, tables,
   footnotes, strikethrough, code), styled by one stylesheet, and macOS prints it to PDF.
-- The one theme is GitHub light, adapted from
-  [github-markdown-css](https://github.com/sindresorhus/github-markdown-css) (MIT).
-  Code blocks have the grey panel but no syntax colouring.
+- The one theme is Nagi's own stylesheet in GitHub light's colours and type
+  (`assets/export/github-light.css`). Code blocks have the grey panel but no syntax
+  colouring.
 - Paper size follows the Mac's setting (A4 or Letter). Text stays selectable and links work.
 - Page breaks avoid stranding a heading or splitting a short code block or table row.
+  WebKit ignores "keep with next", so a heading is wrapped with the block after it.
 - Images with relative paths resolve against the document's folder. Nothing is loaded
   from the network and no scripts run.
 - The stylesheet is a separate file, so user themes later mean choosing another CSS file.
@@ -292,4 +293,4 @@ work in a custom element, revisit the editor approach before M1.
 
 omawrite is MIT (© David Heinemeier Hansson). Keep its notice for any ported logic
 or tests. IBM Plex Mono is SIL OFL 1.1; ship `OFL.txt`. Credit the theme. Use Nagi's
-own icon, not omawrite's. Keep the MIT notice of github-markdown-css with the export theme.
+own icon, not omawrite's.
