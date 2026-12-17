@@ -9,6 +9,7 @@ use gpui::{
 
 use super::Editor;
 use crate::theme;
+use crate::ui::prefs::Prefs;
 
 pub struct EditorElement {
     pub editor: Entity<Editor>,
@@ -48,8 +49,9 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let settings = cx.global::<Prefs>().0.clone();
         self.editor
-            .update(cx, |editor, _| editor.lay_out(bounds, window));
+            .update(cx, |editor, _| editor.lay_out(bounds, &settings, window));
     }
 
     fn paint(
@@ -85,16 +87,19 @@ impl Element for EditorElement {
         });
 
         // Taken out while painting, which needs `cx` to itself.
-        let Some((frame, selection, caret, empty)) = self.editor.update(cx, |editor, _| {
-            let frame = editor.frame.take()?;
-            let caret = frame.position(editor.buffer.head(), editor.affinity);
-            Some((
-                frame,
-                editor.buffer.selection(),
-                caret,
-                editor.buffer.is_empty(),
-            ))
-        }) else {
+        let Some((frame, selection, caret, empty, matches, thumb)) =
+            self.editor.update(cx, |editor, _| {
+                let thumb = (editor.bar_until.is_some() || editor.bar_drag)
+                    .then(|| editor.thumb())
+                    .flatten();
+                let frame = editor.frame.take()?;
+                let caret = frame.position(editor.buffer.head(), editor.affinity);
+                let matches = editor.visible_matches(&frame);
+                let selection = editor.buffer.selection();
+                let empty = editor.buffer.is_empty();
+                Some((frame, selection, caret, empty, matches, thumb))
+            })
+        else {
             return;
         };
         let line_height = frame.metrics.line_height;
@@ -119,6 +124,18 @@ impl Element for EditorElement {
             }
             for rect in frame.rects(selection) {
                 window.paint_quad(fill(rect, rgb(theme::SELECTION)));
+            }
+
+            // Over the selection, so that the current match stands out.
+            for (range, current) in &matches {
+                let color = if *current {
+                    theme::CURRENT_MATCH
+                } else {
+                    theme::MATCH
+                };
+                for rect in frame.rects(range.clone()) {
+                    window.paint_quad(fill(rect, rgb(color)));
+                }
             }
 
             for (top, line) in &frame.lines {
@@ -162,6 +179,15 @@ impl Element for EditorElement {
                 }
             }
         });
+        if let Some((top, height)) = thumb {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.right() - px(8.), frame.bounds.top() + top),
+                    size(px(4.), height),
+                ),
+                rgb(theme::MUTED),
+            ));
+        }
         self.editor
             .update(cx, |editor, _| editor.frame = Some(frame));
     }

@@ -73,6 +73,10 @@ impl Buffer {
             .to_string()
     }
 
+    pub fn snapshot(&self) -> Rope {
+        self.rope.clone()
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

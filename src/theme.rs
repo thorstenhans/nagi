@@ -14,5 +14,8 @@ pub const FONT_FAMILY: &str = "IBM Plex Mono";
 pub const FONT_SIZE: f32 = 20.0;
 /// Line height as a multiple of the font's natural (ascent + descent) height.
 pub const LINE_HEIGHT: f32 = 1.4;
-/// Width of the writing column in average character widths.
-pub const COLUMN_CHARS: f32 = 65.0;
+/// Status bar text, the theme's `dark_foreground`.
+pub const BAR: u32 = QUOTE;
+pub const PANEL: u32 = CODE_BACKGROUND;
+pub const MATCH: u32 = 0x725b18;
+pub const CURRENT_MATCH: u32 = 0xb36b20;

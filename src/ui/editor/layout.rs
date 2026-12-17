@@ -11,6 +11,7 @@ use super::display::DisplayMap;
 use super::rows::{Affinity, Rows};
 use crate::document::buffer::Buffer;
 use crate::document::markdown::{Ink, Style, style_line};
+use crate::storage::settings::Settings;
 use crate::theme;
 
 /// What it takes to shape a line, fixed for one window size.
@@ -21,12 +22,14 @@ pub struct Metrics {
     pub line_height: Pixels,
     /// Width of the writing column.
     pub width: Pixels,
+    /// Focus mode.
+    pub focus: bool,
 }
 
 impl Metrics {
-    pub fn new(window_width: Pixels, window: &Window) -> Self {
-        let face = font(theme::FONT_FAMILY);
-        let font_size = px(theme::FONT_SIZE);
+    pub fn new(window_width: Pixels, settings: &Settings, window: &Window) -> Self {
+        let face = font(SharedString::from(settings.font.clone()));
+        let font_size = px(theme::FONT_SIZE * settings.zoom);
         let text_system = window.text_system();
         let font_id = text_system.resolve_font(&face);
         let natural =
@@ -34,9 +37,8 @@ impl Metrics {
         let advance = text_system
             .ch_advance(font_id, font_size)
             .unwrap_or(font_size * 0.6);
-        // omawrite's column: 65 characters, giving way in narrow windows.
-        let width = (advance * theme::COLUMN_CHARS)
-            .min((window_width - advance * 20.).max(px(360.)))
+        // As wide as asked for, giving way only to the window.
+        let width = (advance * settings.column as f32)
             .min(window_width - px(48.))
             .max(px(1.));
         Self {
@@ -44,6 +46,7 @@ impl Metrics {
             font_size,
             line_height: (natural * theme::LINE_HEIGHT).round(),
             width,
+            focus: settings.focus,
         }
     }
 

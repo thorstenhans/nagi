@@ -7,17 +7,23 @@ mod rows;
 mod scroll;
 
 use std::ops::Range;
+use std::time::Duration;
+
+use ropey::Rope;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollEvent, UTF16Selection, Window,
-    actions, div, point, prelude::*, px, rgb, size,
+    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollEvent, Task, UTF16Selection,
+    Window, actions, div, point, prelude::*, px, rgb, size,
 };
 
 use crate::document::buffer::Buffer;
 use crate::document::edit;
 use crate::document::focus;
+use crate::document::search::Pattern;
+use crate::storage::settings::Settings;
 use crate::theme;
+use crate::ui::prefs::{ZoomIn, ZoomOut};
 use element::EditorElement;
 use layout::{Frame, Line, Metrics};
 use rows::Affinity;
@@ -74,7 +80,6 @@ actions!(
         Paste,
         Undo,
         Redo,
-        ToggleFocus,
     ]
 );
 
@@ -135,7 +140,6 @@ pub fn bind_keys(cx: &mut App) {
         "cmd-v" => Paste,
         "cmd-z" => Undo,
         "cmd-shift-z" => Redo,
-        "cmd-d" => ToggleFocus,
     );
 }
 
@@ -158,8 +162,13 @@ pub struct Editor {
     /// Scroll the caret into view at the next layout.
     reveal: bool,
     frame: Option<Frame>,
-    /// Dim everything but the current paragraph.
-    focus_mode: bool,
+    /// What the find bar is looking for, and where its current match starts.
+    search: Option<(Pattern, Option<usize>)>,
+    /// The scrollbar shows briefly after scrolling.
+    bar_until: Option<Task<()>>,
+    bar_drag: bool,
+    /// Cmd+scroll not yet worth a zoom step.
+    zoom_scroll: f32,
     /// Where the mouse went down, until it has moved far enough to be a drag.
     pressed_at: Option<Point<Pixels>>,
 }
@@ -179,7 +188,10 @@ impl Editor {
             scroll: None,
             reveal: false,
             frame: None,
-            focus_mode: false,
+            search: None,
+            bar_until: None,
+            bar_drag: false,
+            zoom_scroll: 0.,
             pressed_at: None,
         }
     }
@@ -212,17 +224,146 @@ impl Editor {
     }
 
     /// The lines focus mode leaves bright.
-    fn bright(&self) -> Option<Range<usize>> {
-        self.focus_mode.then(|| focus::lines(&self.buffer))
+    fn bright(&self, metrics: &Metrics) -> Option<Range<usize>> {
+        metrics.focus.then(|| focus::lines(&self.buffer))
     }
 
     fn shape(&self, metrics: &Metrics, index: usize, window: &Window) -> Line {
-        metrics.shape(&self.buffer, index, self.bright().as_ref(), window)
+        metrics.shape(&self.buffer, index, self.bright(metrics).as_ref(), window)
+    }
+
+    /// A copy of the text that is cheap to make and can cross threads.
+    pub fn snapshot(&self) -> Rope {
+        self.buffer.snapshot()
+    }
+
+    pub fn selected_text(&self) -> String {
+        self.buffer.slice(self.buffer.selection())
+    }
+
+    pub fn caret(&self) -> usize {
+        self.buffer.selection().start
+    }
+
+    /// Every match in the document, in order.
+    pub fn matches(&self, pattern: &Pattern) -> Vec<Range<usize>> {
+        (0..self.buffer.line_count())
+            .flat_map(|i| {
+                let (start, line) = self.buffer.line(i);
+                pattern
+                    .find(&line)
+                    .into_iter()
+                    .map(move |m| start + m.start..start + m.end)
+            })
+            .collect()
+    }
+
+    /// Marks the matches of `pattern` on screen.
+    pub fn set_search(
+        &mut self,
+        pattern: Option<Pattern>,
+        current: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search = pattern.map(|p| (p, current));
+        cx.notify();
+    }
+
+    /// Selects `range` and scrolls to it.
+    pub fn show(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.buffer.select(range.start, range.end);
+        self.affinity = Affinity::default();
+        self.goal_x = None;
+        self.reveal = true;
+        cx.notify();
+    }
+
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.buffer.replace(Some(range), text);
+        cx.notify();
+    }
+
+    /// Replaces them all as one edit. The ranges are in order and apart.
+    pub fn replace_each(&mut self, ranges: &[Range<usize>], text: &str, cx: &mut Context<Self>) {
+        let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+            return;
+        };
+        let mut new = String::new();
+        let mut from = first.start;
+        for range in ranges {
+            new.push_str(&self.buffer.slice(from..range.start));
+            new.push_str(text);
+            from = range.end;
+        }
+        self.buffer.replace(Some(first.start..last.end), &new);
+        cx.notify();
+    }
+
+    /// The matches on the lines in view, and which of them is current.
+    fn visible_matches(&self, frame: &Frame) -> Vec<(Range<usize>, bool)> {
+        let Some((pattern, current)) = &self.search else {
+            return Vec::new();
+        };
+        frame
+            .lines
+            .iter()
+            .flat_map(|(_, line)| {
+                let (start, text) = self.buffer.line(line.index);
+                pattern.find(&text).into_iter().map(move |m| {
+                    (
+                        start + m.start..start + m.end,
+                        *current == Some(start + m.start),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Where the scrollbar's thumb is, as top and height within the view. It
+    /// goes by lines, as the heights of unseen ones are not known.
+    fn thumb(&self) -> Option<(Pixels, Pixels)> {
+        let frame = self.frame.as_ref()?;
+        let scroll = self.scroll?;
+        let total = self.buffer.line_count();
+        let view = frame.bounds.size.height;
+        let seen = frame
+            .lines
+            .iter()
+            .filter(|(top, _)| *top < view && *top >= px(0.))
+            .count()
+            .max(1);
+        if scroll.line == 0 && seen >= total {
+            return None;
+        }
+        let height = (view * (seen as f32 / total as f32)).max(px(30.)).min(view);
+        let top = (view - height) * (scroll.line as f32 / (total - seen).max(1) as f32).min(1.);
+        Some((top, height))
+    }
+
+    fn flash_bar(&mut self, cx: &mut Context<Self>) {
+        self.bar_until = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(800))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.bar_until = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn drag_bar(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else { return };
+        let at = ((y - frame.bounds.top()) / frame.bounds.size.height).clamp(0., 1.);
+        let line = (at * (self.buffer.line_count() - 1) as f32).round() as usize;
+        self.scroll = Some(Scroll { line, offset: 0. });
+        self.flash_bar(cx);
+        cx.notify();
     }
 
     /// Applies pending scrolling and shapes the lines that will be on screen.
-    fn lay_out(&mut self, bounds: Bounds<Pixels>, window: &Window) {
-        let metrics = Metrics::new(bounds.size.width, window);
+    fn lay_out(&mut self, bounds: Bounds<Pixels>, settings: &Settings, window: &Window) {
+        let metrics = Metrics::new(bounds.size.width, settings, window);
         let height = (bounds.size.height - px(EDGE * 2.)).max(metrics.line_height);
         let column = Bounds::new(
             point(
@@ -232,7 +373,7 @@ impl Editor {
             size(metrics.width, height),
         );
         let view = self.view(&metrics, bounds.size.height);
-        let bright = self.bright();
+        let bright = self.bright(&metrics);
         let shape = |i| metrics.shape(&self.buffer, i, bright.as_ref(), window);
         let mut measure = |i| f32::from(shape(i).height(metrics.line_height));
         let mut scroll = self.scroll.unwrap_or_else(|| Scroll::top(&view));
@@ -246,7 +387,7 @@ impl Editor {
                 index,
                 row as f32 * line_height,
                 line_height,
-                theme::FONT_SIZE * 2.,
+                f32::from(metrics.font_size) * 2.,
                 &mut measure,
             );
         } else {
@@ -285,6 +426,7 @@ impl Editor {
     fn scroll_by(&mut self, delta: Pixels, cx: &mut Context<Self>) {
         if let Some(scroll) = &mut self.scroll {
             scroll.offset += f32::from(delta);
+            self.flash_bar(cx);
             cx.notify();
         }
     }
@@ -416,7 +558,14 @@ impl Editor {
         Some(self.frame.as_ref()?.hit(position))
     }
 
-    fn on_mouse_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        // The strip along the right edge is the scrollbar's.
+        if e.position.x > window.viewport_size().width - px(14.) && self.thumb().is_some() {
+            self.bar_drag = true;
+            self.drag_bar(e.position.y, cx);
+            return;
+        }
         let Some((offset, affinity)) = self.hit(e.position) else {
             return;
         };
@@ -448,6 +597,10 @@ impl Editor {
     }
 
     fn drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.bar_drag {
+            self.drag_bar(position.y, cx);
+            return;
+        }
         if self.drag.is_none() {
             return;
         }
@@ -495,11 +648,28 @@ impl Editor {
     fn end_drag(&mut self) {
         self.drag = None;
         self.pressed_at = None;
+        self.bar_drag = false;
     }
 
-    fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(frame) = &self.frame else { return };
         let delta = e.delta.pixel_delta(frame.metrics.line_height);
+        if e.modifiers.platform {
+            // Cmd+scroll changes the text size, a step at a time.
+            if self.zoom_scroll * f32::from(delta.y) < 0. {
+                self.zoom_scroll = 0.;
+            }
+            self.zoom_scroll += f32::from(delta.y) / 50.;
+            while self.zoom_scroll >= 1. {
+                window.dispatch_action(Box::new(ZoomIn), cx);
+                self.zoom_scroll -= 1.;
+            }
+            while self.zoom_scroll <= -1. {
+                window.dispatch_action(Box::new(ZoomOut), cx);
+                self.zoom_scroll += 1.;
+            }
+            return;
+        }
         self.scroll_by(-delta.y, cx);
     }
 
@@ -794,10 +964,6 @@ impl Render for Editor {
             )
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                 this.buffer.select_all();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleFocus, _, cx| {
-                this.focus_mode = !this.focus_mode;
                 cx.notify();
             }))
             .on_action(cx.listener(Self::copy))

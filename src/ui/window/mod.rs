@@ -1,25 +1,53 @@
 //! A window and the file behind it: saving, the questions it asks, and the
 //! recovery snapshot.
 
+mod find;
+mod fonts;
+mod shortcuts;
+mod status;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, Focusable, KeyBinding, PathPromptOptions, PromptButton,
-    PromptLevel, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
-    WindowOptions, actions, div, prelude::*, px, size,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding,
+    PathPromptOptions, PromptButton, PromptLevel, Subscription, Task, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 
 use super::editor::Editor;
+use super::field::Dismiss;
+use super::prefs::{self, Prefs};
+use crate::document::words;
 use crate::document::words::suggested_file_name;
 use crate::storage::file::{Document, SaveError};
 use crate::storage::recovery::{self, Slot, Snapshot};
+use find::Find;
+use fonts::Fonts;
 
-actions!(nagi, [NewWindow, Open, Save, SaveAs, CloseWindow, Quit]);
+actions!(
+    nagi,
+    [
+        NewWindow,
+        Open,
+        Save,
+        SaveAs,
+        CloseWindow,
+        Quit,
+        ShowFind,
+        ShowReplace,
+        FindNext,
+        FindPrevious,
+        ChooseFont,
+        ToggleFullScreen,
+        ShowShortcuts
+    ]
+);
 
 const AUTOSAVE_AFTER: Duration = Duration::from_millis(500);
 const SNAPSHOT_WITHIN: Duration = Duration::from_millis(750);
 const POLL_EVERY: Duration = Duration::from_secs(1);
+const COUNT_AFTER: Duration = Duration::from_millis(150);
 
 /// What a new window holds.
 #[derive(Default)]
@@ -77,8 +105,14 @@ pub struct DocumentWindow {
     asking: bool,
     autosave: Option<Task<()>>,
     snapshot: Option<Task<()>>,
+    words: usize,
+    counting: Option<Task<()>>,
+    find: Find,
+    fonts: Fonts,
+    shortcuts_open: bool,
+    sheet_focus: FocusHandle,
     _poll: Task<()>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -89,6 +123,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-s", SaveAs, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-f", ShowFind, None),
+        KeyBinding::new("alt-cmd-f", ShowReplace, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        KeyBinding::new("cmd-shift-/", ShowShortcuts, None),
+        KeyBinding::new("cmd-?", ShowShortcuts, None),
+        KeyBinding::new("escape", Dismiss, Some("Sheet")),
     ]);
     cx.on_action(|_: &NewWindow, cx| open_window(Contents::default(), cx));
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
@@ -140,7 +182,7 @@ fn activate_existing(path: &Path, cx: &mut App) -> bool {
 
 pub fn open_window(contents: Contents, cx: &mut App) {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
+        window_bounds: Some(placement(cx)),
         window_min_size: Some(size(px(720.), px(520.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Nagi".into()),
@@ -173,6 +215,19 @@ pub fn open_window(contents: Contents, cx: &mut App) {
     .detach();
 }
 
+/// Where the last window was, a little further along for each one already
+/// open, or the middle of the screen.
+fn placement(cx: &mut App) -> WindowBounds {
+    let step = px(24. * documents(cx).len() as f32);
+    match cx.global::<Prefs>().0.window {
+        Some([x, y, w, h]) if w >= 720. && h >= 520. => WindowBounds::Windowed(Bounds::new(
+            point(px(x) + step, px(y) + step),
+            size(px(w), px(h)),
+        )),
+        _ => WindowBounds::centered(None, size(px(1280.), px(820.)), cx),
+    }
+}
+
 impl DocumentWindow {
     fn new(contents: Contents, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| Editor::new(&contents.text, cx));
@@ -182,7 +237,26 @@ impl DocumentWindow {
         // Catches an exit that asks no questions, such as from the Dock.
         let quitting = cx.on_app_quit(|this, cx| {
             this.write_snapshot(cx);
+            prefs::save(cx);
             async {}
+        });
+        let find = Find::new(cx);
+        let fonts = Fonts::new(cx);
+        let queried = cx.observe(&find.query, |this, _, cx| this.query_changed(cx));
+        let filtered = cx.observe(&fonts.filter, |this, filter, cx| {
+            let text = filter.read(cx).text();
+            this.filter_changed(text, cx);
+        });
+        let moved = cx.observe_window_bounds(window, |_, window, cx| {
+            if let WindowBounds::Windowed(b) = window.window_bounds() {
+                // Kept in memory; written when a window closes or Nagi quits.
+                cx.global_mut::<Prefs>().0.window = Some([
+                    b.origin.x.into(),
+                    b.origin.y.into(),
+                    b.size.width.into(),
+                    b.size.height.into(),
+                ]);
+            }
         });
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -211,9 +285,16 @@ impl DocumentWindow {
             asking: false,
             autosave: None,
             snapshot: None,
+            words: 0,
+            counting: None,
+            find,
+            fonts,
+            shortcuts_open: false,
+            sheet_focus: cx.focus_handle(),
             _poll: poll,
-            _subscriptions: [edits, quitting],
+            _subscriptions: vec![edits, quitting, queried, filtered, moved],
         };
+        this.count_words(cx);
         this.show_state(window, cx);
         this
     }
@@ -249,6 +330,28 @@ impl DocumentWindow {
         window.set_window_edited(self.is_dirty(cx));
         self.schedule_snapshot(window, cx);
         self.schedule_autosave(window, cx);
+        self.count_words(cx);
+        // Matches follow the text, without taking the writer's caret.
+        if self.find.open {
+            self.search(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Counted off the main thread, a moment after the last change.
+    fn count_words(&mut self, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).snapshot();
+        self.counting = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COUNT_AFTER).await;
+            let count = cx
+                .background_executor()
+                .spawn(async move { words::count(text.chars()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.words = count;
+                cx.notify();
+            });
+        }));
     }
 
     /// Not put off by further typing, so a long burst is still covered.
@@ -301,6 +404,7 @@ impl DocumentWindow {
             slot.clear();
         }
         self.show_state(window, cx);
+        cx.notify();
     }
 
     /// Saves to the document's file. Returns whether it is now saved.
@@ -438,6 +542,7 @@ impl DocumentWindow {
                 });
                 this.seen = this.editor.read(cx).revision();
                 this.now_saved(window, cx);
+                this.count_words(cx);
             });
         });
     }
@@ -505,6 +610,7 @@ impl DocumentWindow {
                     .update(cx, |editor, cx| editor.replace_all(&text, cx));
                 self.seen = self.editor.read(cx).revision();
                 self.now_saved(window, cx);
+                self.count_words(cx);
             }
             Err(error) => self.alert("Could not reload.", &error.to_string(), window, cx),
         }
@@ -527,6 +633,7 @@ impl DocumentWindow {
         if let Some(slot) = &self.slot {
             slot.clear();
         }
+        prefs::save(cx);
         true
     }
 
@@ -581,6 +688,7 @@ impl DocumentWindow {
             slot.clear();
         }
         self.saved = Some(self.editor.read(cx).revision());
+        prefs::save(cx);
         window.remove_window();
         if quitting {
             cx.defer(quit);
@@ -597,15 +705,38 @@ fn default_directory() -> PathBuf {
 }
 
 impl Render for DocumentWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = cx.global::<Prefs>().0.status_bar;
         div()
             .size_full()
+            .relative()
             .on_action(cx.listener(|this, _: &Save, window, cx| this.save_command(window, cx)))
             .on_action(cx.listener(|this, _: &SaveAs, window, cx| this.save_as(None, window, cx)))
             .on_action(cx.listener(|this, _: &Open, window, cx| this.open(window, cx)))
             .on_action(
                 cx.listener(|this, _: &CloseWindow, window, cx| this.close_command(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ShowFind, window, cx| this.open_find(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowReplace, window, cx| this.open_find(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.step_match(true, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.step_match(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &ChooseFont, window, cx| this.toggle_fonts(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowShortcuts, window, cx| this.show_shortcuts(window, cx)),
+            )
+            .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| window.toggle_fullscreen()))
             .child(self.editor.clone())
+            .when(status, |page| page.child(self.status_bar(window, cx)))
+            .when(self.find.open, |page| page.child(self.find_bar(cx)))
+            .when(self.fonts.open, |page| page.child(self.font_list(cx)))
+            .when(self.shortcuts_open, |page| {
+                page.child(self.shortcut_sheet(cx))
+            })
     }
 }
