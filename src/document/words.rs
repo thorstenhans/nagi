@@ -77,6 +77,33 @@ pub fn count(chars: impl IntoIterator<Item = char>) -> usize {
     count
 }
 
+/// A name to offer for saving, taken from the first line.
+pub fn suggested_file_name(first_line: &str) -> String {
+    let cleaned: String = first_line
+        .trim()
+        .chars()
+        .map(|c| {
+            if c == '/' || c == ':' || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .take(120)
+        .collect();
+    // Heading marks make poor file names, and a leading dot hides a file.
+    // Nor should a sentence's full stop double the one before the extension.
+    let name = cleaned
+        .trim_start_matches(['#', '.', ' '])
+        .trim_end_matches(['.', ' ']);
+    let name = if name.is_empty() { "Untitled" } else { name };
+    if name.to_ascii_lowercase().ends_with(".md") {
+        name.to_owned()
+    } else {
+        format!("{name}.md")
+    }
+}
+
 /// Whole minutes, rounded up; nothing takes no time.
 pub fn reading_minutes(words: usize) -> usize {
     words.div_ceil(WORDS_PER_MINUTE)
@@ -108,6 +135,21 @@ mod tests {
             ("", 0),
         ] {
             assert_eq!(count(text.chars()), words, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn suggests_safe_names() {
+        for (line, name) in [
+            ("My first draft", "My first draft.md"),
+            ("A/B", "A-B.md"),
+            ("", "Untitled.md"),
+            ("..", "Untitled.md"),
+            ("# Heading: two", "Heading- two.md"),
+            ("Already.md", "Already.md"),
+            ("A whole sentence.", "A whole sentence.md"),
+        ] {
+            assert_eq!(suggested_file_name(line), name, "{line:?}");
         }
     }
 

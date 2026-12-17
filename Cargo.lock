@@ -2748,7 +2748,10 @@ dependencies = [
  "fancy-regex",
  "gpui",
  "gpui_platform",
+ "libc",
  "ropey",
+ "serde",
+ "serde_json",
  "unicode-script",
  "unicode-segmentation",
 ]

@@ -42,8 +42,8 @@ being pure Rust on GPUI with the Osaka Jade theme.
 | Inline styling | `fancy-regex` | omawrite's patterns use look-behind, which `regex` lacks |
 | PDF export | `pulldown-cmark`, then CSS in an off-screen `WKWebView` | See section 5 |
 | macOS APIs | `objc2`, `objc2-app-kit`, `objc2-web-kit` | |
-| File watching | `notify` | |
-| Settings, recovery | `serde`, `serde_json`, `directories` | |
+| File watching | a one-second check of each open file | The check before every write is what guards the file |
+| Settings, recovery | `serde`, `serde_json` | |
 
 **Toolchain.** This Mac has Rust 1.100 and Command Line Tools, but no Xcode.
 An empty GPUI window **compiles** here with `runtime_shaders`, which builds the Metal
@@ -172,7 +172,10 @@ Transparent title bar with the page colour running under the traffic lights.
 - Before writing, compare the disk contents with the last known contents. On a
   mismatch, pause auto-save and ask: reload or keep mine.
 - Save atomically (temp file + rename), keeping permissions and extended attributes.
-- CRLF becomes LF, as in omawrite. A file that is not valid UTF-8 is never auto-saved.
+- CRLF becomes LF, as in omawrite, and such a file waits for an explicit save.
+  A file that is not valid UTF-8 is not opened, so it cannot be damaged.
+- ⌘O opens into a blank window, otherwise into a new one.
+- After a crash, every unsaved draft comes back in its own window.
 - Suggested name: first line, sanitised, at most 120 characters, plus `.md`.
 - Closing or opening with unsaved changes asks: Cancel, Discard or Save.
 

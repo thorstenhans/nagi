@@ -167,7 +167,11 @@ pub struct Editor {
 impl Editor {
     pub fn new(text: &str, cx: &mut Context<Self>) -> Self {
         Self {
-            buffer: Buffer::new(text),
+            buffer: {
+                let mut buffer = Buffer::new(text);
+                buffer.move_to(0, false);
+                buffer
+            },
             focus_handle: cx.focus_handle(),
             affinity: Affinity::default(),
             goal_x: None,
@@ -178,6 +182,33 @@ impl Editor {
             focus_mode: false,
             pressed_at: None,
         }
+    }
+
+    pub fn text(&self) -> String {
+        self.buffer.text()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// Changes whenever the text does.
+    pub fn revision(&self) -> u64 {
+        self.buffer.revision()
+    }
+
+    /// Shows another document, with its own undo history.
+    pub fn load(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.buffer = Buffer::new(text);
+        self.buffer.move_to(0, false);
+        self.affinity = Affinity::default();
+        self.scroll = None;
+        cx.notify();
+    }
+
+    pub fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.buffer.replace_all(text);
+        cx.notify();
     }
 
     /// The lines focus mode leaves bright.

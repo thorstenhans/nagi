@@ -20,6 +20,8 @@ pub struct Buffer {
     /// Text an input method is still composing, such as a pending dead key.
     marked: Option<Range<usize>>,
     history: History,
+    /// Counts changes to the text.
+    revision: u64,
     /// The code fence open before each line, worked out as far as asked for.
     fences: RefCell<Vec<Option<Fence>>>,
 }
@@ -69,6 +71,10 @@ impl Buffer {
         self.rope
             .slice(self.rope.byte_to_char(range.start)..self.rope.byte_to_char(range.end))
             .to_string()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn byte(&self, offset: usize) -> u8 {
@@ -217,6 +223,7 @@ impl Buffer {
         let end = self.rope.byte_to_char(range.end);
         self.rope.remove(start..end);
         self.rope.insert(start, text);
+        self.revision += 1;
         change
     }
 
@@ -225,6 +232,22 @@ impl Buffer {
         let change = self.splice(range, text);
         self.selected = Selection::caret(change.start + text.len());
         self.history.record(change, before, self.selected, kind);
+    }
+
+    /// Swaps in a whole new text as one edit, keeping the caret where it was
+    /// as far as that goes.
+    pub fn replace_all(&mut self, text: &str) {
+        let caret = self.head();
+        self.replace(Some(0..self.len()), text);
+        let mut caret = caret.min(self.len());
+        while caret > 0 && !self.rope_is_boundary(caret) {
+            caret -= 1;
+        }
+        self.move_to(caret, false);
+    }
+
+    fn rope_is_boundary(&self, offset: usize) -> bool {
+        self.rope.char_to_byte(self.rope.byte_to_char(offset)) == offset
     }
 
     /// Commits `text` over `range`, the composing text, or the selection.

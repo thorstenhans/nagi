@@ -1,13 +1,10 @@
 use std::borrow::Cow;
+use std::path::PathBuf;
 
-use gpui::Focusable;
-use gpui::{
-    App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions,
-    prelude::*, px, size,
-};
-use nagi::ui::editor::{self, Bold, Editor, Italic, Link, Strikethrough, ToggleFocus};
-
-actions!(nagi, [Quit]);
+use gpui::{App, Menu, MenuItem};
+use nagi::storage::recovery::{self, Slot};
+use nagi::ui::editor::{self, Bold, Italic, Link, Strikethrough, ToggleFocus};
+use nagi::ui::window::{self, CloseWindow, Contents, NewWindow, Open, Quit, Save, SaveAs};
 
 const FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
@@ -16,20 +13,49 @@ const FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/IBMPlexMono-BoldItalic.ttf"),
 ];
 
-/// The text of the file named on the command line, or nothing. Nagi does not
-/// save yet, so the file itself is never touched.
-fn initial_text() -> String {
-    let Some(path) = std::env::args_os().nth(1) else {
-        return String::new();
-    };
-    std::fs::read_to_string(&path).unwrap_or_else(|error| {
-        eprintln!("nagi: could not read {}: {error}", path.to_string_lossy());
-        String::new()
-    })
+const USAGE: &str = "Usage: nagi [FILE]
+
+Opens FILE, a Markdown file, or an empty page without one.
+
+Options:
+  -h, --help  Show this message and exit";
+
+/// A window for each draft left by a crash, and one for the file asked for
+/// unless a draft already is that file.
+fn starting_windows(file: Option<PathBuf>) -> Vec<Contents> {
+    let mut windows: Vec<Contents> = recovery::directory()
+        .map(|dir| Slot::orphans(&dir))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(slot, snapshot)| Contents::recovered(slot, snapshot))
+        .collect();
+    if let Some(path) = file
+        && !windows.iter().any(|w| w.path() == Some(&path))
+    {
+        match Contents::file(&path) {
+            Ok(contents) => windows.push(contents),
+            Err(error) => eprintln!("nagi: could not open {}: {error}", path.display()),
+        }
+    }
+    if windows.is_empty() {
+        windows.push(Contents::default());
+    }
+    windows
 }
 
 fn main() {
-    let text = initial_text();
+    let argument = std::env::args_os().nth(1);
+    if argument
+        .as_deref()
+        .is_some_and(|a| a == "-h" || a == "--help")
+    {
+        println!("{USAGE}");
+        return;
+    }
+    // Absolute, so that a recovered draft does not depend on where Nagi was
+    // started from.
+    let file = argument.map(|a| std::path::absolute(&a).unwrap_or_else(|_| a.into()));
+
     gpui_platform::application().run(move |cx: &mut App| {
         if let Err(error) = cx
             .text_system()
@@ -39,10 +65,18 @@ fn main() {
         }
 
         editor::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        window::bind_keys(cx);
         cx.set_menus([
             Menu::new("Nagi").items([MenuItem::action("Quit Nagi", Quit)]),
+            Menu::new("File").items([
+                MenuItem::action("New Window", NewWindow),
+                MenuItem::action("Open…", Open),
+                MenuItem::separator(),
+                MenuItem::action("Save", Save),
+                MenuItem::action("Save As…", SaveAs),
+                MenuItem::separator(),
+                MenuItem::action("Close Window", CloseWindow),
+            ]),
             Menu::new("Format").items([
                 MenuItem::action("Bold", Bold),
                 MenuItem::action("Italic", Italic),
@@ -58,32 +92,9 @@ fn main() {
         })
         .detach();
 
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1280.), px(820.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(720.), px(520.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Nagi".into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let opening = cx.open_window(options, move |window, cx| {
-            let editor = cx.new(|cx| Editor::new(&text, cx));
-            window.focus(&editor.read(cx).focus_handle(cx), cx);
-            editor
-        });
-        cx.spawn(async move |cx| {
-            if let Err(error) = opening.await {
-                eprintln!("nagi: could not open a window: {error}");
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
+        for contents in starting_windows(file.clone()) {
+            window::open_window(contents, cx);
+        }
         cx.activate(true);
     });
 }
