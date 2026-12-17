@@ -1,0 +1,12 @@
+[package]
+name = "nagi"
+version = "0.1.0"
+edition = "2024"
+description = "A distraction-free Markdown writing app for macOS"
+publish = false
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+ropey = "1.6"
+unicode-segmentation = "1"
