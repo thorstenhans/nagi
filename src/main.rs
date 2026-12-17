@@ -5,7 +5,7 @@ use gpui::{
     App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions,
     prelude::*, px, size,
 };
-use nagi::ui::editor::{self, Editor};
+use nagi::ui::editor::{self, Editor, ToggleFocus};
 
 actions!(nagi, [Quit]);
 
@@ -16,8 +16,21 @@ const FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/IBMPlexMono-BoldItalic.ttf"),
 ];
 
+/// The text of the file named on the command line, or nothing. Nagi does not
+/// save yet, so the file itself is never touched.
+fn initial_text() -> String {
+    let Some(path) = std::env::args_os().nth(1) else {
+        return String::new();
+    };
+    std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        eprintln!("nagi: could not read {}: {error}", path.to_string_lossy());
+        String::new()
+    })
+}
+
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
+    let text = initial_text();
+    gpui_platform::application().run(move |cx: &mut App| {
         if let Err(error) = cx
             .text_system()
             .add_fonts(FONTS.iter().map(|&f| Cow::Borrowed(f)).collect())
@@ -28,7 +41,10 @@ fn main() {
         editor::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus([Menu::new("Nagi").items([MenuItem::action("Quit Nagi", Quit)])]);
+        cx.set_menus([
+            Menu::new("Nagi").items([MenuItem::action("Quit Nagi", Quit)]),
+            Menu::new("View").items([MenuItem::action("Focus Mode", ToggleFocus)]),
+        ]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -50,8 +66,8 @@ fn main() {
             }),
             ..Default::default()
         };
-        let opening = cx.open_window(options, |window, cx| {
-            let editor = cx.new(Editor::new);
+        let opening = cx.open_window(options, move |window, cx| {
+            let editor = cx.new(|cx| Editor::new(&text, cx));
             window.focus(&editor.read(cx).focus_handle(cx), cx);
             editor
         });

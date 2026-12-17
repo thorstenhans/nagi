@@ -1,70 +1,135 @@
 //! The editor view: key actions, mouse, and the macOS text input protocol.
 
+mod display;
 mod element;
 mod layout;
 mod rows;
+mod scroll;
 
 use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    UTF16Selection, Window, actions, div, point, prelude::*, px, rgb, size,
+    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollEvent, UTF16Selection, Window,
+    actions, div, point, prelude::*, px, rgb, size,
 };
 
 use crate::document::buffer::Buffer;
+use crate::document::focus;
 use crate::theme;
 use element::EditorElement;
-use layout::Layout;
+use layout::{Frame, Line, Metrics};
 use rows::Affinity;
+use scroll::{Scroll, View};
+
+/// Space above and below the scrolling text, where omawrite has its footer.
+const EDGE: f32 = 32.;
+/// How far below the last line the view can scroll.
+const BOTTOM_SPACE: f32 = 220.;
 
 actions!(
     editor,
     [
         Backspace,
         Delete,
+        DeleteWordBack,
+        DeleteWordForward,
+        DeleteToRowStart,
         Newline,
         Left,
         Right,
         Up,
         Down,
+        WordLeft,
+        WordRight,
+        RowStart,
+        RowEnd,
+        DocumentStart,
+        DocumentEnd,
+        PageUp,
+        PageDown,
         SelectLeft,
         SelectRight,
         SelectUp,
         SelectDown,
-        LineStart,
-        LineEnd,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectRowStart,
+        SelectRowEnd,
+        SelectDocumentStart,
+        SelectDocumentEnd,
+        SelectPageUp,
+        SelectPageDown,
         SelectAll,
         Copy,
         Cut,
         Paste,
+        Undo,
+        Redo,
+        ToggleFocus,
     ]
 );
 
 const CONTEXT: &str = "Editor";
 
 pub fn bind_keys(cx: &mut App) {
-    let context = Some(CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, context),
-        KeyBinding::new("delete", Delete, context),
-        KeyBinding::new("enter", Newline, context),
-        KeyBinding::new("shift-enter", Newline, context),
-        KeyBinding::new("left", Left, context),
-        KeyBinding::new("right", Right, context),
-        KeyBinding::new("up", Up, context),
-        KeyBinding::new("down", Down, context),
-        KeyBinding::new("shift-left", SelectLeft, context),
-        KeyBinding::new("shift-right", SelectRight, context),
-        KeyBinding::new("shift-up", SelectUp, context),
-        KeyBinding::new("shift-down", SelectDown, context),
-        KeyBinding::new("cmd-left", LineStart, context),
-        KeyBinding::new("cmd-right", LineEnd, context),
-        KeyBinding::new("cmd-a", SelectAll, context),
-        KeyBinding::new("cmd-c", Copy, context),
-        KeyBinding::new("cmd-x", Cut, context),
-        KeyBinding::new("cmd-v", Paste, context),
-    ]);
+    macro_rules! bind {
+        ($($key:literal => $action:ident),* $(,)?) => {
+            cx.bind_keys([$(KeyBinding::new($key, $action, Some(CONTEXT))),*])
+        };
+    }
+    bind!(
+        "backspace" => Backspace,
+        "shift-backspace" => Backspace,
+        "delete" => Delete,
+        "alt-backspace" => DeleteWordBack,
+        "alt-delete" => DeleteWordForward,
+        "cmd-backspace" => DeleteToRowStart,
+        "enter" => Newline,
+        "shift-enter" => Newline,
+        "left" => Left,
+        "right" => Right,
+        "up" => Up,
+        "down" => Down,
+        "alt-left" => WordLeft,
+        "alt-right" => WordRight,
+        "cmd-left" => RowStart,
+        "cmd-right" => RowEnd,
+        "home" => RowStart,
+        "end" => RowEnd,
+        "cmd-up" => DocumentStart,
+        "cmd-down" => DocumentEnd,
+        "pageup" => PageUp,
+        "pagedown" => PageDown,
+        "shift-left" => SelectLeft,
+        "shift-right" => SelectRight,
+        "shift-up" => SelectUp,
+        "shift-down" => SelectDown,
+        "alt-shift-left" => SelectWordLeft,
+        "alt-shift-right" => SelectWordRight,
+        "cmd-shift-left" => SelectRowStart,
+        "cmd-shift-right" => SelectRowEnd,
+        "shift-home" => SelectRowStart,
+        "shift-end" => SelectRowEnd,
+        "cmd-shift-up" => SelectDocumentStart,
+        "cmd-shift-down" => SelectDocumentEnd,
+        "shift-pageup" => SelectPageUp,
+        "shift-pagedown" => SelectPageDown,
+        "cmd-a" => SelectAll,
+        "cmd-c" => Copy,
+        "cmd-x" => Cut,
+        "cmd-v" => Paste,
+        "cmd-z" => Undo,
+        "cmd-shift-z" => Redo,
+        "cmd-d" => ToggleFocus,
+    );
+}
+
+/// What a mouse drag selects by, and what the first click selected.
+enum Drag {
+    Characters,
+    Words(Range<usize>),
+    Paragraphs(Range<usize>),
 }
 
 pub struct Editor {
@@ -73,19 +138,109 @@ pub struct Editor {
     affinity: Affinity,
     /// Column the caret aims for while moving up and down.
     goal_x: Option<Pixels>,
-    selecting: bool,
-    layout: Option<Layout>,
+    drag: Option<Drag>,
+    /// `None` until the first layout, which starts at the top.
+    scroll: Option<Scroll>,
+    /// Scroll the caret into view at the next layout.
+    reveal: bool,
+    frame: Option<Frame>,
+    /// Dim everything but the current paragraph.
+    focus_mode: bool,
+    /// Where the mouse went down, until it has moved far enough to be a drag.
+    pressed_at: Option<Point<Pixels>>,
 }
 
 impl Editor {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(text: &str, cx: &mut Context<Self>) -> Self {
         Self {
-            buffer: Buffer::default(),
+            buffer: Buffer::new(text),
             focus_handle: cx.focus_handle(),
             affinity: Affinity::default(),
             goal_x: None,
-            selecting: false,
-            layout: None,
+            drag: None,
+            scroll: None,
+            reveal: false,
+            frame: None,
+            focus_mode: false,
+            pressed_at: None,
+        }
+    }
+
+    /// The lines focus mode leaves bright.
+    fn bright(&self) -> Option<Range<usize>> {
+        self.focus_mode.then(|| focus::lines(&self.buffer))
+    }
+
+    fn shape(&self, metrics: &Metrics, index: usize, window: &Window) -> Line {
+        metrics.shape(&self.buffer, index, self.bright().as_ref(), window)
+    }
+
+    /// Applies pending scrolling and shapes the lines that will be on screen.
+    fn lay_out(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+        let metrics = Metrics::new(bounds.size.width, window);
+        let height = (bounds.size.height - px(EDGE * 2.)).max(metrics.line_height);
+        let column = Bounds::new(
+            point(
+                (bounds.left() + (bounds.size.width - metrics.width) / 2.).round(),
+                bounds.top() + px(EDGE),
+            ),
+            size(metrics.width, height),
+        );
+        let view = self.view(&metrics, bounds.size.height);
+        let bright = self.bright();
+        let shape = |i| metrics.shape(&self.buffer, i, bright.as_ref(), window);
+        let mut measure = |i| f32::from(shape(i).height(metrics.line_height));
+        let mut scroll = self.scroll.unwrap_or_else(|| Scroll::top(&view));
+        if std::mem::take(&mut self.reveal) {
+            let index = self.buffer.line_of(self.buffer.head());
+            let line = shape(index);
+            let (row, _) = line.locate(self.buffer.head(), self.affinity);
+            let line_height = f32::from(metrics.line_height);
+            scroll.reveal(
+                &view,
+                index,
+                row as f32 * line_height,
+                line_height,
+                theme::FONT_SIZE * 2.,
+                &mut measure,
+            );
+        } else {
+            scroll.settle(&view, &mut measure);
+        }
+        self.scroll = Some(scroll);
+
+        let mut lines: Vec<(Pixels, Line)> = Vec::new();
+        let mut top = px(-scroll.offset);
+        for index in scroll.line..self.buffer.line_count() {
+            if top >= height && !lines.is_empty() {
+                break;
+            }
+            let line = shape(index);
+            let next = top + line.height(metrics.line_height);
+            lines.push((top, line));
+            top = next;
+        }
+        self.frame = Some(Frame {
+            metrics,
+            bounds: column,
+            lines,
+        });
+    }
+
+    fn view(&self, metrics: &Metrics, window_height: Pixels) -> View {
+        let window_height = f32::from(window_height);
+        View {
+            lines: self.buffer.line_count(),
+            height: (window_height - EDGE * 2.).max(f32::from(metrics.line_height)),
+            top_inset: ((window_height * 0.05).max(42.) - EDGE).max(0.),
+            bottom_space: BOTTOM_SPACE,
+        }
+    }
+
+    fn scroll_by(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+        if let Some(scroll) = &mut self.scroll {
+            scroll.offset += f32::from(delta);
+            cx.notify();
         }
     }
 
@@ -93,12 +248,14 @@ impl Editor {
         self.buffer.move_to(offset, extend);
         self.affinity = affinity;
         self.goal_x = None;
+        self.reveal = true;
         cx.notify();
     }
 
     fn edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.affinity = Affinity::default();
         self.goal_x = None;
+        self.reveal = true;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -114,65 +271,191 @@ impl Editor {
         self.move_to(offset, extend, Affinity::default(), cx);
     }
 
-    /// Moves by one visual row, not one logical line.
-    fn vertical(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
-        let Some(layout) = &self.layout else { return };
-        let at = layout.position(self.buffer.head(), self.affinity);
-        let x = self.goal_x.unwrap_or(at.x);
-        let step = if down {
-            layout.line_height
+    fn word(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+        let head = self.buffer.head();
+        let offset = if forward {
+            self.buffer.next_word(head)
         } else {
-            -layout.line_height
+            self.buffer.previous_word(head)
         };
-        let target = at.y + step + layout.line_height / 2.;
-        let last = layout.position(self.buffer.len(), Affinity::Downstream).y;
-        let (offset, affinity) = if target < px(0.) {
-            (0, Affinity::default())
-        } else if target > last + layout.line_height {
-            (self.buffer.len(), Affinity::default())
-        } else {
-            layout.hit(point(x, target))
+        self.move_to(offset, extend, Affinity::default(), cx);
+    }
+
+    fn document_edge(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        let offset = if end { self.buffer.len() } else { 0 };
+        self.move_to(offset, extend, Affinity::default(), cx);
+    }
+
+    /// Moves by visual rows, which may lead through lines that are off screen.
+    fn vertical(&mut self, rows: isize, extend: bool, window: &Window, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else { return };
+        let metrics = frame.metrics.clone();
+        let mut line = self.shape(&metrics, self.buffer.line_of(self.buffer.head()), window);
+        let (mut row, at) = line.locate(self.buffer.head(), self.affinity);
+        let x = self.goal_x.unwrap_or(at);
+
+        let mut off_the_end = None;
+        for _ in 0..rows.unsigned_abs() {
+            if rows > 0 && row + 1 < line.rows.count() {
+                row += 1;
+            } else if rows < 0 && row > 0 {
+                row -= 1;
+            } else if rows > 0 && line.index + 1 < self.buffer.line_count() {
+                line = self.shape(&metrics, line.index + 1, window);
+                row = 0;
+            } else if rows < 0 && line.index > 0 {
+                line = self.shape(&metrics, line.index - 1, window);
+                row = line.rows.count() - 1;
+            } else {
+                off_the_end = Some(if rows > 0 { self.buffer.len() } else { 0 });
+                break;
+            }
+        }
+        let (offset, affinity) = match off_the_end {
+            Some(offset) => (offset, Affinity::default()),
+            None => line.hit(row, x),
         };
         self.move_to(offset, extend, affinity, cx);
         self.goal_x = Some(x);
     }
 
+    /// A screenful, less two rows of overlap; the view moves with the caret.
+    fn page(&mut self, down: bool, extend: bool, window: &Window, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else { return };
+        let line_height = frame.metrics.line_height;
+        let rows = ((frame.bounds.size.height / line_height) as isize - 2).max(1);
+        let rows = if down { rows } else { -rows };
+        self.scroll_by(line_height * rows as f32, cx);
+        self.vertical(rows, extend, window, cx);
+    }
+
     /// Start or end of the visual row holding the caret.
-    fn row_edge(&mut self, end: bool, cx: &mut Context<Self>) {
-        let Some(layout) = &self.layout else { return };
-        let y = layout.position(self.buffer.head(), self.affinity).y;
-        let x = if end {
-            layout.bounds.size.width * 2.
+    fn row_offset(&self, end: bool, window: &Window) -> Option<(usize, Affinity)> {
+        let metrics = &self.frame.as_ref()?.metrics;
+        let line = self.shape(metrics, self.buffer.line_of(self.buffer.head()), window);
+        let (row, _) = line.locate(self.buffer.head(), self.affinity);
+        let local = if end {
+            line.rows.end(row)
         } else {
-            px(0.)
+            line.rows.start(row)
         };
-        let (offset, affinity) = layout.hit(point(x, y + layout.line_height / 2.));
-        self.move_to(offset, false, affinity, cx);
+        let (local, affinity) = line.rows.place(row, local);
+        Some((line.offset(local), affinity))
+    }
+
+    fn row_edge(&mut self, end: bool, extend: bool, window: &Window, cx: &mut Context<Self>) {
+        if let Some((offset, affinity)) = self.row_offset(end, window) {
+            self.move_to(offset, extend, affinity, cx);
+        }
+    }
+
+    fn delete_to(&mut self, target: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.delete_to(target);
+        self.edited(window, cx);
+    }
+
+    fn delete_to_row_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((start, _)) = self.row_offset(false, window) else {
+            return;
+        };
+        // At the start of a row already, take the character before it.
+        let target = if start == self.buffer.head() {
+            self.buffer.previous(start)
+        } else {
+            start
+        };
+        self.delete_to(target, window, cx);
     }
 
     fn hit(&self, position: Point<Pixels>) -> Option<(usize, Affinity)> {
-        let layout = self.layout.as_ref()?;
-        Some(layout.hit(position - layout.bounds.origin))
+        Some(self.frame.as_ref()?.hit(position))
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selecting = true;
-        if let Some((offset, affinity)) = self.hit(e.position) {
-            self.move_to(offset, e.modifiers.shift, affinity, cx);
+        let Some((offset, affinity)) = self.hit(e.position) else {
+            return;
+        };
+        self.pressed_at = Some(e.position);
+        let offset = if e.click_count > 1 {
+            self.buffer.head()
+        } else {
+            offset
+        };
+        let (drag, selection) = match e.click_count {
+            1 => (Drag::Characters, None),
+            2 => {
+                let word = self.buffer.word_at(offset);
+                (Drag::Words(word.clone()), Some(word))
+            }
+            _ => {
+                let paragraph = self.buffer.paragraph_at(offset);
+                (Drag::Paragraphs(paragraph.clone()), Some(paragraph))
+            }
+        };
+        self.drag = Some(drag);
+        match selection {
+            Some(range) => {
+                self.buffer.select(range.start, range.end);
+                cx.notify();
+            }
+            None => self.move_to(offset, e.modifiers.shift, affinity, cx),
         }
     }
 
-    fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting {
+    fn drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.drag.is_none() {
             return;
         }
-        if let Some((offset, affinity)) = self.hit(e.position) {
-            self.move_to(offset, true, affinity, cx);
+        if let Some(start) = self.pressed_at {
+            let moved = position - start;
+            if moved.x.abs() < px(4.) && moved.y.abs() < px(4.) {
+                return;
+            }
+            self.pressed_at = None;
         }
+        let (Some(drag), Some(frame)) = (&self.drag, &self.frame) else {
+            return;
+        };
+        // Past the top or bottom edge, the view follows the pointer.
+        let past = if position.y < frame.bounds.top() {
+            position.y - frame.bounds.top()
+        } else {
+            (position.y - frame.bounds.bottom()).max(px(0.))
+        };
+        let (offset, affinity) = frame.hit(position);
+        let by = |origin: &Range<usize>, here: Range<usize>| {
+            if here.start < origin.start {
+                (origin.end, here.start)
+            } else {
+                (origin.start, here.end.max(origin.end))
+            }
+        };
+        let (anchor, head) = match drag {
+            Drag::Characters => {
+                self.buffer.move_to(offset, true);
+                self.affinity = affinity;
+                self.goal_x = None;
+                self.scroll_by(past, cx);
+                cx.notify();
+                return;
+            }
+            Drag::Words(origin) => by(origin, self.buffer.word_at(offset)),
+            Drag::Paragraphs(origin) => by(origin, self.buffer.paragraph_at(offset)),
+        };
+        self.buffer.select(anchor, head);
+        self.scroll_by(past, cx);
+        cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.selecting = false;
+    fn end_drag(&mut self) {
+        self.drag = None;
+        self.pressed_at = None;
+    }
+
+    fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(frame) = &self.frame else { return };
+        let delta = e.delta.pixel_delta(frame.metrics.line_height);
+        self.scroll_by(-delta.y, cx);
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -192,7 +475,10 @@ impl Editor {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            // Never joined to typing, however short.
+            self.buffer.move_to(self.buffer.head(), true);
             self.buffer.replace(None, &text);
+            self.buffer.move_to(self.buffer.head(), false);
             self.edited(window, cx);
         }
     }
@@ -230,8 +516,7 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         let range = self.buffer.range_from_utf16(&range_utf16);
-        self.buffer.move_to(range.start, false);
-        self.buffer.move_to(range.end, true);
+        self.buffer.select(range.start, range.end);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -283,11 +568,11 @@ impl EntityInputHandler for Editor {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.buffer.range_from_utf16(&range_utf16);
-        let layout = self.layout.as_ref()?;
-        let at = layout.position(range.start, Affinity::Downstream);
+        let frame = self.frame.as_ref()?;
+        let at = frame.position(range.start, Affinity::Downstream)?;
         Some(Bounds::new(
-            layout.bounds.origin + at,
-            size(px(1.), layout.line_height),
+            frame.bounds.origin + at,
+            size(px(1.), frame.metrics.line_height),
         ))
     }
 
@@ -299,9 +584,9 @@ impl EntityInputHandler for Editor {
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
         let range = self.buffer.range_from_utf16(&range_utf16);
-        self.layout
+        self.frame
             .as_ref()
-            .map_or_else(Vec::new, |layout| layout.rects(range))
+            .map_or_else(Vec::new, |frame| frame.rects(range))
     }
 
     fn character_index_for_point(
@@ -337,31 +622,104 @@ impl Render for Editor {
                 this.buffer.delete_forward();
                 this.edited(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &DeleteWordBack, window, cx| {
+                let target = this.buffer.previous_word(this.buffer.head());
+                this.delete_to(target, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteWordForward, window, cx| {
+                let target = this.buffer.next_word(this.buffer.head());
+                this.delete_to(target, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteToRowStart, window, cx| {
+                this.delete_to_row_start(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Newline, window, cx| {
                 this.buffer.replace(None, "\n");
                 this.edited(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| {
+                this.buffer.undo();
+                this.edited(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| {
+                this.buffer.redo();
+                this.edited(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Left, _, cx| this.horizontal(false, false, cx)))
             .on_action(cx.listener(|this, _: &Right, _, cx| this.horizontal(true, false, cx)))
+            .on_action(cx.listener(|this, _: &Up, window, cx| this.vertical(-1, false, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Down, window, cx| this.vertical(1, false, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &WordLeft, _, cx| this.word(false, false, cx)))
+            .on_action(cx.listener(|this, _: &WordRight, _, cx| this.word(true, false, cx)))
+            .on_action(
+                cx.listener(|this, _: &RowStart, window, cx| {
+                    this.row_edge(false, false, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &RowEnd, window, cx| this.row_edge(true, false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &DocumentStart, _, cx| this.document_edge(false, false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &DocumentEnd, _, cx| this.document_edge(true, false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PageUp, window, cx| this.page(false, false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PageDown, window, cx| this.page(true, false, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.horizontal(false, true, cx)))
             .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.horizontal(true, true, cx)))
-            .on_action(cx.listener(|this, _: &Up, _, cx| this.vertical(false, false, cx)))
-            .on_action(cx.listener(|this, _: &Down, _, cx| this.vertical(true, false, cx)))
-            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.vertical(false, true, cx)))
-            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.vertical(true, true, cx)))
-            .on_action(cx.listener(|this, _: &LineStart, _, cx| this.row_edge(false, cx)))
-            .on_action(cx.listener(|this, _: &LineEnd, _, cx| this.row_edge(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &SelectUp, window, cx| this.vertical(-1, true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectDown, window, cx| this.vertical(1, true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SelectWordLeft, _, cx| this.word(false, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectWordRight, _, cx| this.word(true, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectRowStart, window, cx| {
+                this.row_edge(false, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectRowEnd, window, cx| {
+                this.row_edge(true, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectDocumentStart, _, cx| {
+                this.document_edge(false, true, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SelectDocumentEnd, _, cx| {
+                    this.document_edge(true, true, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectPageUp, window, cx| {
+                    this.page(false, true, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectPageDown, window, cx| {
+                    this.page(true, true, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                 this.buffer.select_all();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFocus, _, cx| {
+                this.focus_mode = !this.focus_mode;
                 cx.notify();
             }))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(EditorElement {
                 editor: cx.entity(),
             })

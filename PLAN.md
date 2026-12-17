@@ -11,17 +11,18 @@ disagree about editing behaviour, omawrite wins unless listed under *Deviations*
 
 **In v1**
 
-- One centred writing column on a dark jade page, and nothing else but a quiet footer
+- One centred writing column on a dark jade page, and nothing else but a quiet, optional status bar
 - Live Markdown styling: inline markers hide until the caret is inside the span
 - Smart Return, list indent with Tab / Shift+Tab, bold / italic / strike / link toggles
 - Paste a URL over a selection to make a link
 - Open, save, save as, auto-save, crash recovery, external change detection
 - Find and replace
-- Font picker, text zoom (50–300 %), fullscreen
-- Word count, copy as HTML, shortcut sheet
+- Font picker, text zoom (50–300 %), adjustable line width, fullscreen
+- Focus mode: everything but the current paragraph is dimmed
+- Word count and reading time, PDF export, shortcut sheet
 - `nagi [FILE]` on the command line, `.md` file association
 
-**Later:** printing.
+**Later:** printing, and your own CSS themes for PDF export.
 
 **Not planned:** light mode, other themes, tabs, file tree, preview pane, plugins,
 sync, translations and right-to-left mirroring (omawrite ships many UI languages),
@@ -39,8 +40,8 @@ being pure Rust on GPUI with the Osaka Jade theme.
 | Platform | `gpui_platform = "=0.3.0"`, features `font-kit`, `runtime_shaders` | |
 | Text buffer | `ropey` | |
 | Inline styling | `fancy-regex` | omawrite's patterns use look-behind, which `regex` lacks |
-| HTML export | `pulldown-cmark` | |
-| Pasteboard, print | `objc2`, `objc2-app-kit` | GPUI's clipboard holds no HTML flavour |
+| PDF export | `pulldown-cmark`, then CSS in an off-screen `WKWebView` | See section 5 |
+| macOS APIs | `objc2`, `objc2-app-kit`, `objc2-web-kit` | |
 | File watching | `notify` | |
 | Settings, recovery | `serde`, `serde_json`, `directories` | |
 
@@ -63,29 +64,34 @@ nagi/
   Cargo.toml
   assets/fonts/          IBM Plex Mono (4 faces) + OFL.txt
   assets/icon/
+  assets/export/         github-light.css
   src/
     main.rs              app setup, CLI arguments, menus, key bindings
     lib.rs
     theme.rs             Osaka Jade constants
     document/
-      buffer.rs          rope, selection, undo/redo
+      buffer.rs          rope, selection, IME composition
+      history.rs         undo/redo steps
       edit.rs            smart return, indent, wrap toggle, link, paste
       markdown.rs        line -> styled spans + marker ranges; fence state
       search.rs          case and accent folding, matches, replace
-      words.rs           word count, suggested file name
+      words.rs           word count, reading time, suggested file name
+      focus.rs           the range of the current paragraph
+    export/
+      html.rs            Markdown -> one self-contained HTML page with a theme
     storage/
       file.rs            atomic save, auto-save, conflict detection
       recovery.rs        draft snapshots
-      settings.rs        font, zoom, window bounds
+      settings.rs        font, zoom, line width, focus, status bar, window bounds
     ui/
-      window.rs          layout, footer, window state
+      window.rs          layout, status bar, window state
       editor/
         element.rs       layout and paint
         input.rs         EntityInputHandler (IME, dead keys)
         display_map.rs   source offsets <-> visible offsets
         scroll.rs        caret following
       find_bar.rs  font_picker.rs  dialogs.rs  shortcuts.rs
-    platform/macos.rs    pasteboard HTML, print, open-file events
+    platform/macos.rs    HTML -> PDF, open-file events
   tests/
 ```
 
@@ -98,7 +104,8 @@ nagi/
    is inside their span. It maps offsets in both directions.
 4. `element.rs` shapes the visible string with GPUI's text system, wrapped at the
    column width, and paints selection, search matches, text and caret.
-5. Only lines in view are shaped; heights of other lines are cached or estimated.
+5. Only lines in view are shaped. The scroll position is a line plus an offset into it,
+   so the heights of other lines are never needed.
 
 Headings are bold at body size, as in omawrite, so one font size per line is enough.
 
@@ -121,21 +128,25 @@ From [omacom/omarchy-osaka-jade-theme](https://github.com/omacom/omarchy-osaka-j
 | Selection | `#32473B` |
 | Selected text | `#F7E8B2` |
 | Panels, code background | `#23372B` |
-| Markdown markers, placeholder, quotes | `#53685B` |
-| Footer text and icons | `#81B8A8` at 55–75 % opacity |
+| Markdown markers, placeholder | `#53685B` |
+| Quote text | `#81B8A8` |
+| Status bar text and icons | `#81B8A8` at 55–75 % opacity |
+| Dimmed text in focus mode | `#53685B` |
 | Search match / current match | `#725B18` / `#B36B20` |
 
-The last three rows are Nagi's choices or omawrite's fixed colours, not theme
-mappings. Check marker and quote contrast on screen in M1: `#53685B` on `#111C18`
-is faint, and quotes are running text.
+The search, status bar, dimmed and marker rows are Nagi's choices or omawrite's fixed
+colours. Quote text is the theme's `dark_foreground`: the muted green it replaced was
+too faint for running text.
 
 ### Metrics (from omawrite, at zoom 100 %)
 
 - IBM Plex Mono, 20 px; line height 140 % of the font's natural line height
-- Column: 65 average character widths, narrower in small windows, never under 24 px margins
+- Column: 65 average character widths by default, adjustable (section 5), narrower in small
+  windows, never under 24 px margins
 - Window 1280×820, minimum 720×520
 - Top inset: the larger of 42 px and 5 % of window height
-- Footer 32 px: save, open, font and status on the left; word count on the right, 11 px
+- Status bar 32 px: save, open, font and status on the left; word count and reading
+  time on the right, 11 px
 - Caret 1 px
 - Empty, unfocused document shows `# Start writing`
 
@@ -165,6 +176,49 @@ Transparent title bar with the page colour running under the traffic lights.
 - Suggested name: first line, sanitised, at most 120 characters, plus `.md`.
 - Closing or opening with unsaved changes asks: Cancel, Discard or Save.
 
+### Focus mode
+
+⌘D toggles it. The paragraph holding the caret keeps the normal text colour; all other
+text, including headings, links, code and markers, is drawn in `#53685B`.
+
+- A paragraph is a run of non-blank lines. A fenced code block counts as one paragraph,
+  blank lines included.
+- A selection across several paragraphs keeps all of them bright.
+- On a blank line everything is dimmed until you type.
+- The setting is remembered.
+
+### Line width and zoom
+
+Both are remembered.
+
+- **Line width:** ⌃⌘→ widens the column, ⌃⌘← narrows it, ⌃⌘0 returns to 65. Steps of
+  5 characters, from 40 to 120. The window edge (less 24 px margins) is the limit.
+- **Zoom:** ⌘= and ⌘- change the text size, ⌘0 resets it, ⌘+scroll does the same.
+  Line width is counted in characters, so a line holds the same text at every zoom.
+
+⌥⌘= and ⌥⌘- are avoided because macOS uses them for screen zoom.
+
+### Status bar
+
+⌘/ shows or hides the whole bar; it is shown by default. Small dimmed text, bottom
+right: `1,248 words · 6 min read`. Reading time assumes 230 words a minute, rounded up.
+With the bar hidden, unsaved changes still show as the dot in the window's close button.
+
+### PDF export
+
+⇧⌘E or File › Export as PDF, then a save dialog.
+
+- The Markdown becomes HTML (`pulldown-cmark`: headings, lists, task lists, tables,
+  footnotes, strikethrough, code), styled by one stylesheet, and macOS prints it to PDF.
+- The one theme is GitHub light, adapted from
+  [github-markdown-css](https://github.com/sindresorhus/github-markdown-css) (MIT).
+  Code blocks have the grey panel but no syntax colouring.
+- Paper size follows the Mac's setting (A4 or Letter). Text stays selectable and links work.
+- Page breaks avoid stranding a heading or splitting a short code block or table row.
+- Images with relative paths resolve against the document's folder. Nothing is loaded
+  from the network and no scripts run.
+- The stylesheet is a separate file, so user themes later mean choosing another CSS file.
+
 ### Shortcuts
 
 | Action | Keys |
@@ -176,9 +230,12 @@ Transparent title bar with the page colour running under the traffic lights.
 | Next / previous match | ⌘G / ⇧⌘G |
 | Bold / Italic / Strikethrough / Link | ⌘B / ⌘I / ⇧⌘X / ⌘K |
 | Zoom in / out / reset | ⌘= / ⌘- / ⌘0 (also ⌘+scroll) |
+| Line width wider / narrower / reset | ⌃⌘→ / ⌃⌘← / ⌃⌘0 |
+| Focus mode | ⌘D |
+| Status bar | ⌘/ |
 | Fullscreen | ⌃⌘F |
-| Copy as HTML | ⇧⌘C |
-| Shortcut sheet | ⌘/ |
+| Export as PDF | ⇧⌘E |
+| Shortcut sheet | ⇧⌘/ (⌘?) |
 
 Standard macOS caret movement (⌥ and ⌘ with arrows) applies throughout.
 
@@ -188,6 +245,8 @@ Standard macOS caret movement (⌥ and ⌘ with arrows) applies throughout.
 - A real macOS menu bar.
 - ⌘N opens a window in the same process rather than a new process.
 - One fixed theme; no desktop theme or text-scale following.
+- PDF export replaces omawrite's "copy as HTML".
+- Focus mode, adjustable line width, reading time and hiding the status bar are Nagi's own.
 
 ## 6. Milestones
 
@@ -197,11 +256,12 @@ Each ends in something you can run. Tests come with the code they cover.
 |---|---|---|
 | M0 | **Spike**: window, jade page, bundled font, type a paragraph | App launches with runtime shaders; ¨+u gives ü; a wrapped line takes clicks correctly |
 | M1 | **Editor core**: rope, caret, selection, mouse, clipboard, undo, scrolling, column layout | You can write a page comfortably; a 2 MB file types without lag |
-| M2 | **Markdown**: styling, fences, hidden markers, display map | omawrite's highlighter tests, ported, pass; caret never gets stuck at a hidden marker |
-| M3 | **Writing behaviour**: Return, Backspace, Tab, toggles, paste link, word count | Ported edit and word-count tests pass |
+| M2 | **Markdown**: styling, fences, hidden markers, display map, focus mode | omawrite's highlighter tests, ported, pass; caret never gets stuck at a hidden marker; only the current paragraph is bright in focus mode |
+| M3 | **Writing behaviour**: Return, Backspace, Tab, toggles, paste link, word count and reading time | Ported edit and word-count tests pass |
 | M4 | **Files**: CLI argument, open/save, auto-save, recovery, conflicts, dialogs | `kill -9` mid-draft restores it; an outside edit is never overwritten |
-| M5 | **Chrome**: footer, find/replace, font picker, zoom, fullscreen, menus, shortcut sheet | Every shortcut in section 5 works |
-| M6 | **Ship**: copy as HTML, icon, `Nagi.app` bundle, `.md` association | Double-clicking a `.md` file in Finder can open it in Nagi |
+| M5 | **Chrome**: status bar, scrollbar, find/replace, font picker, zoom, line width, fullscreen, menus, shortcut sheet, saved settings (including focus mode) | Every shortcut in section 5 except Export works |
+| M6 | **PDF export**: small spike first, then the GitHub light theme | A multi-page document exports as paginated, selectable text |
+| M7 | **Ship**: icon, `Nagi.app` bundle, `.md` association | Double-clicking a `.md` file in Finder can open it in Nagi |
 | Later | Printing, signing and notarization | |
 
 M0 is a go/no-go gate. If IME input or wrapped-text hit testing cannot be made to
@@ -222,10 +282,11 @@ work in a custom element, revisit the editor approach before M1.
 | Hidden markers make caret movement feel jumpy | Single display map; property tests |
 | GPUI breaking changes | Exact version pins; upgrade deliberately |
 | Runtime shaders slow the launch | Measure in M0; install Xcode if it matters |
+| `WKWebView` can be awkward to paginate off screen | Spike at the start of M6; its simpler `createPDF` call makes one long page, so it is not enough |
 | VoiceOver does not read a custom editor | Known gap for v1; look at GPUI's accessibility support in M5 |
 
 ## 9. Licensing
 
 omawrite is MIT (© David Heinemeier Hansson). Keep its notice for any ported logic
 or tests. IBM Plex Mono is SIL OFL 1.1; ship `OFL.txt`. Credit the theme. Use Nagi's
-own icon, not omawrite's.
+own icon, not omawrite's. Keep the MIT notice of github-markdown-css with the export theme.

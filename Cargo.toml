@@ -6,7 +6,8 @@ description = "A distraction-free Markdown writing app for macOS"
 publish = false
 
 [dependencies]
+fancy-regex = "0.21.0"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
-ropey = "1.6"
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
 unicode-segmentation = "1"
