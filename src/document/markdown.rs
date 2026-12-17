@@ -33,6 +33,13 @@ pub struct Fence {
     marker: char,
 }
 
+impl Fence {
+    /// Where on the line that opened it the code may begin.
+    pub fn opened_at(self, line: &str) -> usize {
+        line.len() - line.trim_start_matches(' ').len() + self.length
+    }
+}
+
 macro_rules! regex {
     ($pattern:literal) => {{
         static REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).unwrap());

@@ -5,7 +5,7 @@ use gpui::{
     App, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions,
     prelude::*, px, size,
 };
-use nagi::ui::editor::{self, Editor, ToggleFocus};
+use nagi::ui::editor::{self, Bold, Editor, Italic, Link, Strikethrough, ToggleFocus};
 
 actions!(nagi, [Quit]);
 
@@ -43,6 +43,12 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus([
             Menu::new("Nagi").items([MenuItem::action("Quit Nagi", Quit)]),
+            Menu::new("Format").items([
+                MenuItem::action("Bold", Bold),
+                MenuItem::action("Italic", Italic),
+                MenuItem::action("Strikethrough", Strikethrough),
+                MenuItem::action("Link", Link),
+            ]),
             Menu::new("View").items([MenuItem::action("Focus Mode", ToggleFocus)]),
         ]);
         cx.on_window_closed(|cx, _| {

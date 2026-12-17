@@ -71,6 +71,10 @@ impl Buffer {
             .to_string()
     }
 
+    pub fn byte(&self, offset: usize) -> u8 {
+        self.rope.byte(offset)
+    }
+
     /// Moves the caret, keeping the other end of the selection if `extend`.
     pub fn move_to(&mut self, offset: usize, extend: bool) {
         self.selected.head = offset.min(self.len());

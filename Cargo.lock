@@ -2749,6 +2749,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "ropey",
+ "unicode-script",
  "unicode-segmentation",
 ]
 

@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::document::buffer::Buffer;
+use crate::document::edit;
 use crate::document::focus;
 use crate::theme;
 use element::EditorElement;
@@ -36,6 +37,13 @@ actions!(
         DeleteWordForward,
         DeleteToRowStart,
         Newline,
+        SoftNewline,
+        Indent,
+        Outdent,
+        Bold,
+        Italic,
+        Strikethrough,
+        Link,
         Left,
         Right,
         Up,
@@ -86,7 +94,13 @@ pub fn bind_keys(cx: &mut App) {
         "alt-delete" => DeleteWordForward,
         "cmd-backspace" => DeleteToRowStart,
         "enter" => Newline,
-        "shift-enter" => Newline,
+        "shift-enter" => SoftNewline,
+        "tab" => Indent,
+        "shift-tab" => Outdent,
+        "cmd-b" => Bold,
+        "cmd-i" => Italic,
+        "cmd-shift-x" => Strikethrough,
+        "cmd-k" => Link,
         "left" => Left,
         "right" => Right,
         "up" => Up,
@@ -475,12 +489,20 @@ impl Editor {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            // Never joined to typing, however short.
-            self.buffer.move_to(self.buffer.head(), true);
-            self.buffer.replace(None, &text);
-            self.buffer.move_to(self.buffer.head(), false);
+            edit::paste(&mut self.buffer, &text);
             self.edited(window, cx);
         }
+    }
+
+    /// Runs an editing command and shows its result.
+    fn command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Buffer),
+    ) {
+        run(&mut self.buffer);
+        self.edited(window, cx);
     }
 }
 
@@ -615,8 +637,11 @@ impl Render for Editor {
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(|this, _: &Backspace, window, cx| {
-                this.buffer.delete_backward();
-                this.edited(window, cx);
+                this.command(window, cx, |buffer| {
+                    if !edit::delete_paragraph_break(buffer) {
+                        buffer.delete_backward();
+                    }
+                });
             }))
             .on_action(cx.listener(|this, _: &Delete, window, cx| {
                 this.buffer.delete_forward();
@@ -634,8 +659,37 @@ impl Render for Editor {
                 this.delete_to_row_start(window, cx)
             }))
             .on_action(cx.listener(|this, _: &Newline, window, cx| {
-                this.buffer.replace(None, "\n");
-                this.edited(window, cx);
+                this.command(window, cx, edit::smart_return);
+            }))
+            .on_action(cx.listener(|this, _: &SoftNewline, window, cx| {
+                this.command(window, cx, |buffer| buffer.replace(None, "\n"));
+            }))
+            .on_action(cx.listener(|this, _: &Indent, window, cx| {
+                this.command(window, cx, |buffer| {
+                    if !edit::indent_list_items(buffer, false) {
+                        buffer.replace(None, "\t");
+                    }
+                });
+            }))
+            .on_action(cx.listener(|this, _: &Outdent, window, cx| {
+                this.command(window, cx, |buffer| {
+                    edit::indent_list_items(buffer, true);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &Bold, window, cx| {
+                this.command(window, cx, |buffer| edit::toggle_wrap(buffer, "**"));
+            }))
+            .on_action(cx.listener(|this, _: &Italic, window, cx| {
+                this.command(window, cx, |buffer| edit::toggle_wrap(buffer, "*"));
+            }))
+            .on_action(cx.listener(|this, _: &Strikethrough, window, cx| {
+                this.command(window, cx, |buffer| edit::toggle_wrap(buffer, "~~"));
+            }))
+            .on_action(cx.listener(|this, _: &Link, window, cx| {
+                let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+                this.command(window, cx, |buffer| {
+                    edit::insert_link(buffer, clipboard.as_deref().unwrap_or_default());
+                });
             }))
             .on_action(cx.listener(|this, _: &Undo, window, cx| {
                 this.buffer.undo();
