@@ -17,5 +17,7 @@ pub const LINE_HEIGHT: f32 = 1.4;
 /// Status bar text, the theme's `dark_foreground`.
 pub const BAR: u32 = QUOTE;
 pub const PANEL: u32 = CODE_BACKGROUND;
+/// The theme's red.
+pub const MISSPELLED: u32 = 0xff5345;
 pub const MATCH: u32 = 0x725b18;
 pub const CURRENT_MATCH: u32 = 0xb36b20;

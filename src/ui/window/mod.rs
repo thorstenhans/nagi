@@ -1,11 +1,16 @@
 //! A window and the file behind it: saving, the questions it asks, and the
 //! recovery snapshot.
 
+mod about;
 mod export;
 mod find;
 mod fonts;
+mod palette;
+mod preview;
 mod shortcuts;
 mod status;
+
+pub use about::ISSUES_URL;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,7 +18,7 @@ use std::time::Duration;
 use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding,
     PathPromptOptions, PromptButton, PromptLevel, Subscription, Task, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, size,
+    WindowBounds, WindowHandle, WindowOptions, actions, div, point, prelude::*, px, rgb, size,
 };
 
 use super::editor::Editor;
@@ -23,8 +28,11 @@ use crate::document::words;
 use crate::document::words::suggested_file_name;
 use crate::storage::file::{Document, SaveError};
 use crate::storage::recovery::{self, Slot, Snapshot};
+use crate::theme;
 use find::Find;
 use fonts::Fonts;
+use palette::{Mode, Palette};
+use preview::Preview;
 
 actions!(
     nagi,
@@ -42,7 +50,12 @@ actions!(
         ChooseFont,
         ToggleFullScreen,
         ShowShortcuts,
-        ExportPdf
+        ShowAbout,
+        RequestFeature,
+        ExportPdf,
+        ShowPalette,
+        ShowRecent,
+        TogglePreview
     ]
 );
 
@@ -111,7 +124,10 @@ pub struct DocumentWindow {
     counting: Option<Task<()>>,
     find: Find,
     fonts: Fonts,
+    palette: Palette,
+    preview: Option<Preview>,
     shortcuts_open: bool,
+    about_open: bool,
     exporting: bool,
     /// Something to say in the status bar.
     notice: Option<String>,
@@ -136,10 +152,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-/", ShowShortcuts, None),
         KeyBinding::new("cmd-?", ShowShortcuts, None),
         KeyBinding::new("cmd-shift-e", ExportPdf, None),
+        KeyBinding::new("cmd-shift-p", ShowPalette, None),
+        KeyBinding::new("cmd-p", ShowRecent, None),
+        KeyBinding::new("cmd-shift-v", TogglePreview, None),
         KeyBinding::new("escape", Dismiss, Some("Sheet")),
     ]);
     cx.on_action(|_: &NewWindow, cx| open_window(Contents::default(), cx));
     cx.on_action(|_: &Quit, cx| cx.defer(quit));
+    cx.on_action(|_: &RequestFeature, cx| cx.open_url(ISSUES_URL));
 }
 
 fn documents(cx: &App) -> Vec<WindowHandle<DocumentWindow>> {
@@ -184,6 +204,39 @@ fn activate_existing(path: &Path, cx: &mut App) -> bool {
             })
             .unwrap_or(false)
     })
+}
+
+/// Opens a file asked for from outside, such as by Finder.
+pub fn open_file(path: &Path, cx: &mut App) {
+    if activate_existing(path, cx) {
+        return;
+    }
+    let contents = match Contents::file(path) {
+        Ok(contents) => contents,
+        Err(error) => {
+            let message = format!("Could not open {}.", path.display());
+            if let Some(handle) = documents(cx).first() {
+                let _ = handle.update(cx, |this, window, cx| {
+                    this.alert(&message, &error.to_string(), window, cx)
+                });
+            } else {
+                eprintln!("nagi: {message} {error}");
+            }
+            return;
+        }
+    };
+    let blank = documents(cx)
+        .into_iter()
+        .find(|h| h.read(cx).is_ok_and(|this| this.is_blank(cx)));
+    match blank {
+        Some(handle) => {
+            let _ = handle.update(cx, |this, window, cx| {
+                this.adopt(contents, window, cx);
+                window.activate_window();
+            });
+        }
+        None => open_window(contents, cx),
+    }
 }
 
 pub fn open_window(contents: Contents, cx: &mut App) {
@@ -248,7 +301,11 @@ impl DocumentWindow {
         });
         let find = Find::new(cx);
         let fonts = Fonts::new(cx);
+        let palette = Palette::new(cx);
+        let commanded = cx.observe(&palette.query, |this, _, cx| this.command_query_changed(cx));
         let queried = cx.observe(&find.query, |this, _, cx| this.query_changed(cx));
+        // Zoom and line width reach the preview too.
+        let restyled = cx.observe_global::<Prefs>(|this, cx| this.render_preview(cx));
         let filtered = cx.observe(&fonts.filter, |this, filter, cx| {
             let text = filter.read(cx).text();
             this.filter_changed(text, cx);
@@ -295,15 +352,21 @@ impl DocumentWindow {
             counting: None,
             find,
             fonts,
+            palette,
+            preview: None,
             shortcuts_open: false,
+            about_open: false,
             exporting: false,
             notice: None,
             sheet_focus: cx.focus_handle(),
             _poll: poll,
-            _subscriptions: vec![edits, quitting, queried, filtered, moved],
+            _subscriptions: vec![
+                edits, quitting, queried, filtered, commanded, restyled, moved,
+            ],
         };
         this.count_words(cx);
         this.show_state(window, cx);
+        this.remember_file(cx);
         this
     }
 
@@ -336,6 +399,7 @@ impl DocumentWindow {
         }
         self.seen = revision;
         window.set_window_edited(self.is_dirty(cx));
+        self.render_preview(cx);
         self.schedule_snapshot(window, cx);
         self.schedule_autosave(window, cx);
         self.count_words(cx);
@@ -404,6 +468,18 @@ impl DocumentWindow {
         }));
     }
 
+    /// Lists the file under recent ones, if it is on disk.
+    fn remember_file(&self, cx: &mut Context<Self>) {
+        let Some(path) = self.document.path().filter(|p| p.is_file()) else {
+            return;
+        };
+        if cx.global::<Prefs>().0.recent.first().map(PathBuf::as_path) != Some(path) {
+            let path = path.to_owned();
+            // Deferred, as changing a setting redraws every window.
+            cx.defer(move |cx| prefs::update(cx, |s| s.remember(&path)));
+        }
+    }
+
     /// Records that the file now holds the editor's text.
     fn now_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.saved = Some(self.editor.read(cx).revision());
@@ -412,6 +488,7 @@ impl DocumentWindow {
             slot.clear();
         }
         self.show_state(window, cx);
+        self.remember_file(cx);
         cx.notify();
     }
 
@@ -532,7 +609,7 @@ impl DocumentWindow {
                 return;
             }
         };
-        let blank = self.document.path().is_none() && self.editor.read(cx).is_empty();
+        let blank = self.is_blank(cx);
         // Deferred, as looking through the windows includes this one.
         let this = cx.weak_entity();
         window.defer(cx, move |window, cx| {
@@ -543,16 +620,23 @@ impl DocumentWindow {
                 open_window(contents, cx);
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
-                this.document = contents.document;
-                this.editor.update(cx, |editor, cx| {
-                    editor.load(&contents.text, cx);
-                });
-                this.seen = this.editor.read(cx).revision();
-                this.now_saved(window, cx);
-                this.count_words(cx);
-            });
+            let _ = this.update(cx, |this, cx| this.adopt(contents, window, cx));
         });
+    }
+
+    /// An untouched, untitled page, which a file may take over.
+    fn is_blank(&self, cx: &App) -> bool {
+        !self.asking && self.document.path().is_none() && self.editor.read(cx).is_empty()
+    }
+
+    fn adopt(&mut self, contents: Contents, window: &mut Window, cx: &mut Context<Self>) {
+        self.document = contents.document;
+        self.editor.update(cx, |editor, cx| {
+            editor.load(&contents.text, cx);
+        });
+        self.seen = self.editor.read(cx).revision();
+        self.now_saved(window, cx);
+        self.count_words(cx);
     }
 
     fn alert(&mut self, message: &str, detail: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -724,6 +808,15 @@ impl Render for DocumentWindow {
             .on_action(
                 cx.listener(|this, _: &CloseWindow, window, cx| this.close_command(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ShowRecent, window, cx| {
+                this.toggle_palette(Mode::Recent, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &TogglePreview, window, cx| this.toggle_preview(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ShowPalette, window, cx| {
+                this.toggle_palette(Mode::Commands, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ExportPdf, window, cx| this.export_pdf(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowFind, window, cx| this.open_find(false, window, cx)),
@@ -739,13 +832,22 @@ impl Render for DocumentWindow {
             .on_action(
                 cx.listener(|this, _: &ShowShortcuts, window, cx| this.show_shortcuts(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ShowAbout, window, cx| this.show_about(window, cx)))
             .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| window.toggle_fullscreen()))
-            .child(self.editor.clone())
+            .when(self.preview.is_none(), |page| {
+                page.child(self.editor.clone())
+            })
+            .when(self.preview.is_some(), |page| page.bg(rgb(theme::PAGE)))
+            .children(self.preview_page(status))
             .when(status, |page| page.child(self.status_bar(window, cx)))
             .when(self.find.open, |page| page.child(self.find_bar(cx)))
             .when(self.fonts.open, |page| page.child(self.font_list(cx)))
             .when(self.shortcuts_open, |page| {
                 page.child(self.shortcut_sheet(cx))
+            })
+            .when(self.about_open, |page| page.child(self.about_sheet(cx)))
+            .when(self.palette.open, |page| {
+                page.child(self.command_palette(cx))
             })
     }
 }

@@ -12,6 +12,7 @@ pub const ZOOM_STEPS: [f32; 12] = [
     0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
 ];
 pub const COLUMN_DEFAULT: u32 = 65;
+const RECENT_MAX: usize = 20;
 const COLUMN_MIN: u32 = 40;
 const COLUMN_MAX: u32 = 120;
 const COLUMN_STEP: u32 = 5;
@@ -25,6 +26,15 @@ pub struct Settings {
     pub column: u32,
     pub focus: bool,
     pub status_bar: bool,
+    /// Keep the line being written in the middle of the window.
+    pub typewriter: bool,
+    /// Type the closing half of Markdown pairs and code fences.
+    pub auto_pair: bool,
+    pub spelling: bool,
+    /// A language macOS knows, such as `en` or `de`, or `auto`.
+    pub spelling_language: String,
+    /// Files opened or saved, the latest first.
+    pub recent: Vec<PathBuf>,
     /// Left, top, width and height of the last window.
     pub window: Option<[f32; 4]>,
 }
@@ -37,6 +47,11 @@ impl Default for Settings {
             column: COLUMN_DEFAULT,
             focus: false,
             status_bar: true,
+            typewriter: false,
+            auto_pair: true,
+            spelling: true,
+            spelling_language: "en".to_owned(),
+            recent: Vec::new(),
             window: None,
         }
     }
@@ -87,6 +102,22 @@ impl Settings {
         }
     }
 
+    /// English, German, then whatever the text looks like.
+    pub fn next_language(&mut self) {
+        self.spelling_language = match self.spelling_language.as_str() {
+            "en" => "de",
+            "de" => "auto",
+            _ => "en",
+        }
+        .to_owned();
+    }
+
+    pub fn remember(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_owned());
+        self.recent.truncate(RECENT_MAX);
+    }
+
     pub fn widen(&mut self) {
         self.column = (self.column + COLUMN_STEP).min(COLUMN_MAX);
     }
@@ -114,6 +145,19 @@ mod tests {
             s.narrow();
         }
         assert_eq!((s.zoom, s.column), (0.5, 40));
+    }
+
+    #[test]
+    fn recent_files_lead_with_the_latest_and_never_repeat() {
+        let mut s = Settings::default();
+        for i in 0..25 {
+            s.remember(Path::new(&format!("/{i}.md")));
+        }
+        s.remember(Path::new("/10.md"));
+        assert_eq!(s.recent.len(), 20);
+        assert_eq!(s.recent[0], Path::new("/10.md"));
+        assert_eq!(s.recent[1], Path::new("/24.md"));
+        assert_eq!(s.recent.iter().filter(|p| p.ends_with("10.md")).count(), 1);
     }
 
     #[test]

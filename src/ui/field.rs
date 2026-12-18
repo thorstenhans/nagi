@@ -27,6 +27,13 @@ const CONTEXT: &str = "Field";
 const FONT_SIZE: f32 = 15.0;
 
 pub fn bind_keys(cx: &mut App) {
+    // The list of spelling corrections is steered with the same actions.
+    cx.bind_keys([
+        KeyBinding::new("up", Above, Some("Suggestions")),
+        KeyBinding::new("down", Below, Some("Suggestions")),
+        KeyBinding::new("enter", Confirm, Some("Suggestions")),
+        KeyBinding::new("escape", Dismiss, Some("Suggestions")),
+    ]);
     macro_rules! bind {
         ($($key:literal => $action:ident),* $(,)?) => {
             cx.bind_keys([$(KeyBinding::new($key, $action, Some(CONTEXT))),*])

@@ -3,13 +3,16 @@
 use gpui::{
     App, Bounds, ContentMask, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
     GlobalElementId, InspectorElementId, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent,
-    Pixels, SharedString, Style, TextAlign, TextRun, Window, fill, font, point, px, relative, rgb,
-    size,
+    Pixels, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px,
+    relative, rgb, size,
 };
 
 use super::Editor;
 use crate::theme;
 use crate::ui::prefs::Prefs;
+
+/// How far a code block's panel reaches beyond the column on each side.
+const PANEL_PADDING: f32 = 12.;
 
 pub struct EditorElement {
     pub editor: Entity<Editor>,
@@ -87,7 +90,8 @@ impl Element for EditorElement {
         });
 
         // Taken out while painting, which needs `cx` to itself.
-        let Some((frame, selection, caret, empty, matches, thumb)) =
+        let settings = cx.global::<Prefs>().0.clone();
+        let Some((frame, selection, caret, empty, matches, thumb, misspelled)) =
             self.editor.update(cx, |editor, _| {
                 let thumb = (editor.bar_until.is_some() || editor.bar_drag)
                     .then(|| editor.thumb())
@@ -97,7 +101,12 @@ impl Element for EditorElement {
                 let matches = editor.visible_matches(&frame);
                 let selection = editor.buffer.selection();
                 let empty = editor.buffer.is_empty();
-                Some((frame, selection, caret, empty, matches, thumb))
+                let misspelled = if settings.spelling {
+                    editor.visible_misspellings(&frame, &settings.spelling_language)
+                } else {
+                    Vec::new()
+                };
+                Some((frame, selection, caret, empty, matches, thumb, misspelled))
             })
         else {
             return;
@@ -109,6 +118,15 @@ impl Element for EditorElement {
             size(bounds.size.width, frame.bounds.size.height),
         );
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            // Code blocks first, a little wider than the text for padding.
+            for (top, line) in frame.lines.iter().filter(|(_, l)| l.panel) {
+                let origin = frame.bounds.origin + point(-px(PANEL_PADDING), *top);
+                let width = frame.metrics.width + px(PANEL_PADDING * 2.);
+                window.paint_quad(fill(
+                    Bounds::new(origin, size(width, line.height(line_height))),
+                    rgb(theme::CODE_BACKGROUND),
+                ));
+            }
             for (top, line) in &frame.lines {
                 let origin = frame.bounds.origin + point(px(0.), *top);
                 if let Err(error) = line.shaped.paint_background(
@@ -145,6 +163,18 @@ impl Element for EditorElement {
                         .paint(origin, line_height, TextAlign::Left, None, window, cx)
                 {
                     eprintln!("nagi: could not paint text: {error}");
+                }
+            }
+
+            let wave = UnderlineStyle {
+                color: Some(rgb(theme::MISSPELLED).into()),
+                thickness: px(1.),
+                wavy: true,
+            };
+            for range in &misspelled {
+                for rect in frame.rects(range.clone()) {
+                    let under = point(rect.left(), rect.bottom() - rect.size.height * 0.18);
+                    window.paint_underline(under, rect.size.width, &wave);
                 }
             }
 

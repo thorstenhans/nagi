@@ -66,6 +66,22 @@ impl Scroll {
         }
     }
 
+    /// Puts a caret `top` below the start of `line` in the middle of the view.
+    pub fn center(
+        &mut self,
+        view: &View,
+        line: usize,
+        top: f32,
+        caret: f32,
+        height: &mut impl FnMut(usize) -> f32,
+    ) {
+        *self = Self {
+            line,
+            offset: top - (view.height - caret) / 2.,
+        };
+        self.settle(view, height);
+    }
+
     /// Scrolls no further than needed to show a caret `top` below the start
     /// of `line`, keeping `margin` clear around it.
     pub fn reveal(
@@ -163,6 +179,36 @@ mod tests {
         };
         s.settle(&view, &mut height);
         assert_eq!(s, Scroll::top(&view));
+    }
+
+    #[test]
+    fn centering_works_at_both_ends_given_the_room() {
+        let view = View {
+            top_inset: 40.,
+            bottom_space: 50.,
+            ..VIEW
+        };
+        let mut s = Scroll {
+            line: 9,
+            offset: 0.,
+        };
+        s.center(&view, 0, 0., 20., &mut height);
+        assert_eq!(
+            s,
+            Scroll {
+                line: 0,
+                offset: -40.
+            }
+        );
+        // A caret on line 10 starts 40 from the top of the 100 high view.
+        s.center(&view, 10, 0., 20., &mut height);
+        assert_eq!(
+            s,
+            Scroll {
+                line: 9,
+                offset: 20.
+            }
+        );
     }
 
     #[test]

@@ -41,6 +41,13 @@ pub fn inside_fence(buffer: &Buffer, position: usize) -> bool {
 
 /// Return: continues a list or quote, or starts a new paragraph.
 pub fn smart_return(buffer: &mut Buffer) {
+    if !super::pairs::close_fence(buffer) {
+        plain_return(buffer);
+    }
+}
+
+/// [`smart_return`] without closing code fences.
+pub fn plain_return(buffer: &mut Buffer) {
     let selection = buffer.selection();
     let line_start = buffer.line_start(selection.start);
     if inside_fence(buffer, selection.start) {

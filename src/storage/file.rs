@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -34,6 +34,33 @@ pub struct Document {
     known: Option<String>,
     stamp: Option<Stamp>,
     autosave_off: bool,
+}
+
+/// The file a `file://` URL names, which is how Finder says what to open.
+pub fn path_from_url(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    // Past the host, which is empty or "localhost".
+    let path = &rest.as_bytes()[rest.find('/')?..];
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        let escaped = (path[i] == b'%')
+            .then(|| path.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                bytes.push(byte);
+                i += 3;
+            }
+            None => {
+                bytes.push(path[i]);
+                i += 1;
+            }
+        }
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
 /// The text of a file, and whether saving it back would give the same bytes.
@@ -388,6 +415,19 @@ pub(crate) mod tests {
             assert_eq!(on_disk(&path), "a\nb");
             assert!(doc.can_autosave());
         }
+    }
+
+    #[test]
+    fn reads_the_urls_finder_sends() {
+        for (url, path) in [
+            ("file:///a/note.md", "/a/note.md"),
+            ("file://localhost/a/b%20c.md", "/a/b c.md"),
+            ("file:///Gr%C3%BC%C3%9Fe%23.md", "/Grüße#.md"),
+            ("file:///100%.md", "/100%.md"),
+        ] {
+            assert_eq!(path_from_url(url), Some(PathBuf::from(path)), "{url}");
+        }
+        assert_eq!(path_from_url("https://example.com/a.md"), None);
     }
 
     #[test]

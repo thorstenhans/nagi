@@ -5,6 +5,7 @@ mod element;
 mod layout;
 mod rows;
 mod scroll;
+mod spell;
 
 use std::ops::Range;
 use std::time::Duration;
@@ -13,21 +14,24 @@ use ropey::Rope;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollEvent, Task, UTF16Selection,
-    Window, actions, div, point, prelude::*, px, rgb, size,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, Task,
+    UTF16Selection, Window, actions, div, point, prelude::*, px, rgb, size,
 };
 
 use crate::document::buffer::Buffer;
 use crate::document::edit;
 use crate::document::focus;
+use crate::document::markdown;
+use crate::document::pairs;
 use crate::document::search::Pattern;
 use crate::storage::settings::Settings;
 use crate::theme;
-use crate::ui::prefs::{ZoomIn, ZoomOut};
+use crate::ui::prefs::{Prefs, ZoomIn, ZoomOut};
 use element::EditorElement;
 use layout::{Frame, Line, Metrics};
 use rows::Affinity;
 use scroll::{Scroll, View};
+use spell::Spelling;
 
 /// Space above and below the scrolling text, where omawrite has its footer.
 const EDGE: f32 = 32.;
@@ -80,6 +84,7 @@ actions!(
         Paste,
         Undo,
         Redo,
+        SuggestSpelling,
     ]
 );
 
@@ -106,6 +111,7 @@ pub fn bind_keys(cx: &mut App) {
         "cmd-i" => Italic,
         "cmd-shift-x" => Strikethrough,
         "cmd-k" => Link,
+        "cmd-;" => SuggestSpelling,
         "left" => Left,
         "right" => Right,
         "up" => Up,
@@ -143,6 +149,12 @@ pub fn bind_keys(cx: &mut App) {
     );
 }
 
+/// A link under the pointer.
+struct Hovered {
+    url: String,
+    at: Point<Pixels>,
+}
+
 /// What a mouse drag selects by, and what the first click selected.
 enum Drag {
     Characters,
@@ -169,6 +181,12 @@ pub struct Editor {
     bar_drag: bool,
     /// Cmd+scroll not yet worth a zoom step.
     zoom_scroll: f32,
+    /// Typewriter scrolling as of the last layout.
+    typewriter: bool,
+    /// The link under the pointer, and where to say so.
+    hovered: Option<Hovered>,
+    spelling: Spelling,
+    suggest_focus: FocusHandle,
     /// Where the mouse went down, until it has moved far enough to be a drag.
     pressed_at: Option<Point<Pixels>>,
 }
@@ -192,6 +210,10 @@ impl Editor {
             bar_until: None,
             bar_drag: false,
             zoom_scroll: 0.,
+            typewriter: false,
+            hovered: None,
+            spelling: Spelling::default(),
+            suggest_focus: cx.focus_handle(),
             pressed_at: None,
         }
     }
@@ -373,6 +395,11 @@ impl Editor {
             size(metrics.width, height),
         );
         let view = self.view(&metrics, bounds.size.height);
+        // Turning it on brings the caret to the middle straight away.
+        if metrics.typewriter != self.typewriter {
+            self.typewriter = metrics.typewriter;
+            self.reveal = self.scroll.is_some();
+        }
         let bright = self.bright(&metrics);
         let shape = |i| metrics.shape(&self.buffer, i, bright.as_ref(), window);
         let mut measure = |i| f32::from(shape(i).height(metrics.line_height));
@@ -382,14 +409,19 @@ impl Editor {
             let line = shape(index);
             let (row, _) = line.locate(self.buffer.head(), self.affinity);
             let line_height = f32::from(metrics.line_height);
-            scroll.reveal(
-                &view,
-                index,
-                row as f32 * line_height,
-                line_height,
-                f32::from(metrics.font_size) * 2.,
-                &mut measure,
-            );
+            let top = row as f32 * line_height;
+            if metrics.typewriter {
+                scroll.center(&view, index, top, line_height, &mut measure);
+            } else {
+                scroll.reveal(
+                    &view,
+                    index,
+                    top,
+                    line_height,
+                    f32::from(metrics.font_size) * 2.,
+                    &mut measure,
+                );
+            }
         } else {
             scroll.settle(&view, &mut measure);
         }
@@ -415,12 +447,80 @@ impl Editor {
 
     fn view(&self, metrics: &Metrics, window_height: Pixels) -> View {
         let window_height = f32::from(window_height);
+        let line = f32::from(metrics.line_height);
+        let height = (window_height - EDGE * 2.).max(line);
+        // Typewriter scrolling needs room for the first and last lines to
+        // reach the middle.
+        let (top_inset, bottom_space) = if metrics.typewriter {
+            ((height - line) / 2., height / 2.)
+        } else {
+            (
+                ((window_height * 0.05).max(42.) - EDGE).max(0.),
+                BOTTOM_SPACE,
+            )
+        };
         View {
             lines: self.buffer.line_count(),
-            height: (window_height - EDGE * 2.).max(f32::from(metrics.line_height)),
-            top_inset: ((window_height * 0.05).max(42.) - EDGE).max(0.),
-            bottom_space: BOTTOM_SPACE,
+            height,
+            top_inset,
+            bottom_space,
         }
+    }
+
+    /// The link whose text is right under `position`.
+    fn link_at(&self, position: Point<Pixels>) -> Option<String> {
+        let (line, drawn) = self.frame.as_ref()?.char_under(position)?;
+        let (start, source) = self.buffer.line(line.index);
+        if edit::inside_fence(&self.buffer, start) {
+            return None;
+        }
+        markdown::link_url_at(&source, line.map.to_source_byte(drawn))
+    }
+
+    fn hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let url = if self.drag.is_none() {
+            self.link_at(position)
+        } else {
+            None
+        };
+        if url.as_ref() != self.hovered.as_ref().map(|h| &h.url) {
+            self.hovered = url.map(|url| Hovered { url, at: position });
+            cx.notify();
+        }
+    }
+
+    fn unhover(&mut self, cx: &mut Context<Self>) {
+        if self.hovered.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The box that says where the hovered link leads.
+    fn link_hint(&self, window: &Window) -> Option<impl IntoElement + use<>> {
+        let hovered = self.hovered.as_ref()?;
+        let width = px(420.);
+        let left = (hovered.at.x + px(12.))
+            .min(window.viewport_size().width - width - px(8.))
+            .max(px(8.));
+        let openable = edit::link_url(&hovered.url).is_some();
+        Some(
+            div()
+                .absolute()
+                .left(left)
+                .top(hovered.at.y + px(20.))
+                .max_w(width)
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .bg(rgb(theme::PANEL))
+                .text_color(rgb(theme::TEXT))
+                .text_size(px(12.))
+                .font_family(theme::FONT_FAMILY)
+                .child(div().truncate().child(hovered.url.clone()))
+                .when(openable, |hint| {
+                    hint.child(div().text_color(rgb(theme::BAR)).child("⌘-click to open"))
+                }),
+        )
     }
 
     fn scroll_by(&mut self, delta: Pixels, cx: &mut Context<Self>) {
@@ -432,6 +532,7 @@ impl Editor {
     }
 
     fn move_to(&mut self, offset: usize, extend: bool, affinity: Affinity, cx: &mut Context<Self>) {
+        self.spelling.typing = false;
         self.buffer.move_to(offset, extend);
         self.affinity = affinity;
         self.goal_x = None;
@@ -440,6 +541,9 @@ impl Editor {
     }
 
     fn edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.spelling.typing = true;
+        self.spelling.list = None;
+        self.hovered = None;
         self.affinity = Affinity::default();
         self.goal_x = None;
         self.reveal = true;
@@ -560,6 +664,14 @@ impl Editor {
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        // Only web and mail addresses; a document must not be able to have
+        // Nagi open whatever it names.
+        if e.modifiers.platform
+            && let Some(url) = self.link_at(e.position).and_then(|u| edit::link_url(&u))
+        {
+            cx.open_url(&url);
+            return;
+        }
         // The strip along the right edge is the scrollbar's.
         if e.position.x > window.viewport_size().width - px(14.) && self.thumb().is_some() {
             self.bar_drag = true;
@@ -592,7 +704,13 @@ impl Editor {
                 self.buffer.select(range.start, range.end);
                 cx.notify();
             }
-            None => self.move_to(offset, e.modifiers.shift, affinity, cx),
+            None => {
+                self.move_to(offset, e.modifiers.shift, affinity, cx);
+                // The page must not jump from under the pointer.
+                if self.typewriter {
+                    self.reveal = false;
+                }
+            }
         }
     }
 
@@ -652,6 +770,7 @@ impl Editor {
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.unhover(cx);
         let Some(frame) = &self.frame else { return };
         let delta = e.delta.pixel_delta(frame.metrics.line_height);
         if e.modifiers.platform {
@@ -693,6 +812,28 @@ impl Editor {
             edit::paste(&mut self.buffer, &text);
             self.edited(window, cx);
         }
+    }
+
+    /// Handles a typed character that opens or closes a pair. Pasting and
+    /// text still being composed are left as they are.
+    fn auto_pair(&mut self, range: Option<Range<usize>>, text: &str, cx: &App) -> bool {
+        let mut chars = text.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        if !cx.global::<Prefs>().0.auto_pair || !matches!(c, '*' | '_' | '`' | '~' | ' ') {
+            return false;
+        }
+        // A backtick or tilde often arrives by way of a dead key.
+        if let Some(composing) = self.buffer.marked() {
+            self.buffer.replace(Some(composing), "");
+        } else if range.is_some_and(|r| r != self.buffer.selection()) {
+            return false;
+        }
+        if !pairs::type_char(&mut self.buffer, c) {
+            self.buffer.replace(None, text);
+        }
+        true
     }
 
     /// Runs an editing command and shows its result.
@@ -766,7 +907,9 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         let range = range_utf16.map(|r| self.buffer.range_from_utf16(&r));
-        self.buffer.replace(range, text);
+        if !self.auto_pair(range.clone(), text, cx) {
+            self.buffer.replace(range, text);
+        }
         self.edited(window, cx);
     }
 
@@ -830,16 +973,29 @@ impl Focusable for Editor {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("editor")
+            .relative()
+            .on_mouse_move(
+                cx.listener(|this, e: &MouseMoveEvent, _, cx| this.hover(e.position, cx)),
+            )
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered {
+                    this.unhover(cx);
+                }
+            }))
             .size_full()
             .bg(rgb(theme::PAGE))
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(|this, _: &Backspace, window, cx| {
-                this.command(window, cx, |buffer| {
-                    if !edit::delete_paragraph_break(buffer) {
+                let auto_pair = cx.global::<Prefs>().0.auto_pair;
+                this.command(window, cx, move |buffer| {
+                    if !(auto_pair && pairs::delete_pair(buffer))
+                        && !edit::delete_paragraph_break(buffer)
+                    {
                         buffer.delete_backward();
                     }
                 });
@@ -860,7 +1016,11 @@ impl Render for Editor {
                 this.delete_to_row_start(window, cx)
             }))
             .on_action(cx.listener(|this, _: &Newline, window, cx| {
-                this.command(window, cx, edit::smart_return);
+                if cx.global::<Prefs>().0.auto_pair {
+                    this.command(window, cx, edit::smart_return);
+                } else {
+                    this.command(window, cx, edit::plain_return);
+                }
             }))
             .on_action(cx.listener(|this, _: &SoftNewline, window, cx| {
                 this.command(window, cx, |buffer| buffer.replace(None, "\n"));
@@ -966,6 +1126,15 @@ impl Render for Editor {
                 this.buffer.select_all();
                 cx.notify();
             }))
+            .on_action(
+                cx.listener(|this, _: &SuggestSpelling, window, cx| this.suggest_next(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    this.suggest_at(e.position, window, cx)
+                }),
+            )
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
@@ -974,5 +1143,7 @@ impl Render for Editor {
             .child(EditorElement {
                 editor: cx.entity(),
             })
+            .children(self.link_hint(window))
+            .children(self.suggestion_list(window, cx))
     }
 }

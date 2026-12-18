@@ -4,7 +4,9 @@ use gpui::{Context, MouseButton, Window, div, prelude::*, px, rgb, svg};
 
 use super::DocumentWindow;
 use crate::document::words;
+use crate::storage::settings::Settings;
 use crate::theme;
+use crate::ui::prefs::Prefs;
 
 fn grouped(n: usize) -> String {
     let digits = n.to_string();
@@ -16,6 +18,17 @@ fn grouped(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// Which spelling is being checked, briefly.
+fn spelling_label(settings: &Settings) -> &str {
+    match settings.spelling_language.as_str() {
+        _ if !settings.spelling => "spelling off",
+        "auto" => "auto",
+        "en" => "en",
+        "de" => "de",
+        other => other,
+    }
 }
 
 fn summary(count: usize) -> String {
@@ -81,6 +94,11 @@ impl DocumentWindow {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.toggle_fonts(window, cx)),
                     ))
+                    .child(
+                        button("preview", "icons/preview.svg", self.preview.is_some()).on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_preview(window, cx)),
+                        ),
+                    )
                     .when_some(self.notice.clone(), |bar, notice| {
                         bar.child(div().opacity(0.8).child(notice))
                     })
@@ -88,7 +106,11 @@ impl DocumentWindow {
                         bar.child(div().opacity(0.6).child("auto-save off until you save"))
                     }),
             )
-            .child(div().opacity(0.75).child(summary(self.words)))
+            .child(div().opacity(0.75).child(format!(
+                "{} · {}",
+                spelling_label(&cx.global::<Prefs>().0),
+                summary(self.words)
+            )))
     }
 }
 

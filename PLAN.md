@@ -24,7 +24,7 @@ disagree about editing behaviour, omawrite wins unless listed under *Deviations*
 
 **Later:** printing, and your own CSS themes for PDF export.
 
-**Not planned:** light mode, other themes, tabs, file tree, preview pane, plugins,
+**Not planned:** light mode, other themes, tabs, file tree, side-by-side preview, plugins,
 sync, translations and right-to-left mirroring (omawrite ships many UI languages),
 Linux and Windows.
 
@@ -108,6 +108,8 @@ nagi/
    so the heights of other lines are never needed.
 
 Headings are bold at body size, as in omawrite, so one font size per line is enough.
+A fenced code block's background spans the writing column (inline code is shaded only
+behind its text).
 
 Caret movement, clicking and selection must all go through the display map. Test it
 with property tests: every source offset maps to a valid visible offset and back,
@@ -162,6 +164,10 @@ Transparent title bar with the page colour running under the traffic lights.
 - **Backspace** after a paragraph break removes both newlines, under the conditions
   in `deleteParagraphBreakBehindCursor` (`src/Main.qml`).
 - **Tab / Shift+Tab** nests or lifts list items by four spaces.
+- **Auto-closing pairs** (on by default, off from the command palette): `*`, `_`, `` ` ``
+  and `~~` type their closing half, which is typed over rather than doubled; a space or
+  Backspace in an empty pair takes it away again. Return after an unclosed ```` ``` ````
+  line adds the closing fence. Not after a word (`snake_case`, `2*3`) or inside code.
 - **Wrap toggle** unwraps if the marker is present, otherwise wraps (`src/EditorMutations.js`).
 
 ### Files
@@ -223,6 +229,38 @@ With the bar hidden, unsaved changes still show as the dot in the window's close
   from the network and no scripts run.
 - The stylesheet is a separate file, so user themes later mean choosing another CSS file.
 
+### Preview mode
+
+⇧⌘V, the eye in the status bar, or the command palette shows the document rendered in
+place of the editor, in Osaka Jade, following zoom and line width. It is read-only; the
+same key goes back to where you were. Links open in the browser. As in PDF export, no
+scripts run and nothing is loaded from the network. Find leaves the preview.
+
+### Typewriter scrolling, recent files, links
+
+- ⇧⌘T keeps the line being written in the middle of the window. Clicking does not
+  move the page. The setting is remembered.
+- ⌘P lists the last 20 files opened or saved. Printing, when added, needs another key.
+- Pointing at a link shows its address; ⌘-click opens web and mail addresses only.
+
+### Spell checking
+
+macOS's own checker (`NSSpellChecker`), and no other engine. Spelling only.
+
+- ⇧⌘; turns it on and off; it starts on.
+- ⌥⌘; goes through English (the default), German and automatic detection. The command
+  palette has an entry for each. The status bar shows which is in use.
+- Misspellings are underlined. ⌘; or right-click offers corrections, Learn and Ignore.
+  Learn adds to the dictionary the whole Mac shares.
+- Code blocks, inline code, addresses and the word being typed are not checked.
+
+There is no settings dialog: every setting has a shortcut or a command palette entry.
+
+### Command palette
+
+⇧⌘P opens a list of every command with its shortcut, as in Zed. Typing narrows it by
+letters in order, ↑ and ↓ move, Enter runs the highlighted command, Escape closes.
+
 ### Shortcuts
 
 | Action | Keys |
@@ -240,6 +278,11 @@ With the bar hidden, unsaved changes still show as the dot in the window's close
 | Fullscreen | ⌃⌘F |
 | Export as PDF | ⇧⌘E |
 | Shortcut sheet | ⇧⌘/ (⌘?) |
+| Command palette | ⇧⌘P |
+| Spelling on / off, suggestions, language | ⇧⌘; / ⌘; / ⌥⌘; |
+| Recent files | ⌘P |
+| Typewriter scrolling | ⇧⌘T |
+| Open link | ⌘-click |
 
 Standard macOS caret movement (⌥ and ⌘ with arrows) applies throughout.
 
@@ -266,6 +309,7 @@ Each ends in something you can run. Tests come with the code they cover.
 | M5 | **Chrome**: status bar, scrollbar, find/replace, font picker, zoom, line width, fullscreen, menus, shortcut sheet, saved settings (including focus mode) | Every shortcut in section 5 except Export works |
 | M6 | **PDF export**: small spike first, then the GitHub light theme | A multi-page document exports as paginated, selectable text |
 | M7 | **Ship**: icon, `Nagi.app` bundle, `.md` association | Double-clicking a `.md` file in Finder can open it in Nagi |
+| M8 | **Spell checking** with macOS | English and German words are flagged and can be corrected; code is left alone |
 | Later | Printing, signing and notarization | |
 
 M0 is a go/no-go gate. If IME input or wrapped-text hit testing cannot be made to

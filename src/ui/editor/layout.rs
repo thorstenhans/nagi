@@ -10,7 +10,7 @@ use gpui::{
 use super::display::DisplayMap;
 use super::rows::{Affinity, Rows};
 use crate::document::buffer::Buffer;
-use crate::document::markdown::{Ink, Style, style_line};
+use crate::document::markdown::{Ink, Style, opening_fence, style_line};
 use crate::storage::settings::Settings;
 use crate::theme;
 
@@ -24,6 +24,7 @@ pub struct Metrics {
     pub width: Pixels,
     /// Focus mode.
     pub focus: bool,
+    pub typewriter: bool,
 }
 
 impl Metrics {
@@ -47,6 +48,7 @@ impl Metrics {
             line_height: (natural * theme::LINE_HEIGHT).round(),
             width,
             focus: settings.focus,
+            typewriter: settings.typewriter,
         }
     }
 
@@ -64,7 +66,10 @@ impl Metrics {
         let caret = (start..=end)
             .contains(&buffer.head())
             .then(|| buffer.head() - start);
-        let styled = style_line(&source, buffer.fence_before(index), caret);
+        let fence = buffer.fence_before(index);
+        // Part of a fenced block, its opening and closing lines included.
+        let block = fence.is_some() || opening_fence(&source).is_some();
+        let styled = style_line(&source, fence, caret);
         let map = DisplayMap::new(source.len(), styled.hidden);
         let text = map.visible(&source);
         // The part of the composing text that falls on this line, as drawn.
@@ -86,7 +91,11 @@ impl Metrics {
         }
         let runs: Vec<TextRun> = looks
             .into_iter()
-            .map(|(len, style, composing)| self.run(len, style, composing, dimmed))
+            .map(|(len, mut style, composing)| {
+                // A block's panel is painted whole, not behind each run.
+                style.code &= !block;
+                self.run(len, style, composing, dimmed)
+            })
             .collect();
 
         let shaped = window
@@ -101,7 +110,9 @@ impl Metrics {
             .ok()
             .and_then(|lines| lines.into_iter().next())
             .unwrap_or_default();
-        Line::new(index, start, map, shaped)
+        let mut line = Line::new(index, start, map, shaped);
+        line.panel = block && !dimmed;
+        line
     }
 
     fn run(&self, len: usize, style: Style, composing: bool, dimmed: bool) -> TextRun {
@@ -147,6 +158,8 @@ pub struct Line {
     /// In offsets of the drawn text.
     pub rows: Rows,
     pub shaped: WrappedLine,
+    /// Sits on a code block's panel, which spans the column.
+    pub panel: bool,
 }
 
 impl Line {
@@ -162,6 +175,7 @@ impl Line {
             map,
             rows,
             shaped,
+            panel: false,
         }
     }
 
@@ -192,6 +206,17 @@ impl Line {
         self.start + self.map.to_source(local)
     }
 
+    /// The drawn character under `x` on `row`, if there is one there.
+    pub fn char_at(&self, row: usize, x: Pixels) -> Option<usize> {
+        let layout = &self.shaped.unwrapped_layout;
+        let from = layout.x_for_index(self.rows.start(row));
+        let to = layout.x_for_index(self.rows.end(row));
+        if x < px(0.) || x >= to - from {
+            return None;
+        }
+        layout.index_for_x(x + from)
+    }
+
     /// The document offset on `row` nearest to `x`.
     pub fn hit(&self, row: usize, x: Pixels) -> (usize, Affinity) {
         let layout = &self.shaped.unwrapped_layout;
@@ -220,6 +245,18 @@ impl Frame {
         }
         let (row, x) = line.locate(offset, affinity);
         Some(point(x, *top + self.metrics.line_height * row as f32))
+    }
+
+    /// The line and drawn character right under a window position.
+    pub fn char_under(&self, position: Point<Pixels>) -> Option<(&Line, usize)> {
+        let at = position - self.bounds.origin;
+        let i = self.lines.partition_point(|(top, _)| *top <= at.y);
+        let (top, line) = self.lines.get(i.checked_sub(1)?)?;
+        let row = ((at.y - *top) / self.metrics.line_height) as usize;
+        if row >= line.rows.count() {
+            return None;
+        }
+        Some((line, line.char_at(row, at.x)?))
     }
 
     /// The caret position nearest a point in window coordinates.

@@ -1,13 +1,16 @@
 //! The shortcut sheet.
 
-use gpui::{Context, Focusable, MouseButton, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, MouseButton, Window, div, prelude::*, px, rgb, rgba};
 
 use super::DocumentWindow;
 use crate::theme;
 use crate::ui::field::Dismiss;
 
-const SHORTCUTS: [(&str, &str); 25] = [
+const SHORTCUTS: [(&str, &str); 33] = [
     ("Save / Save as", "⌘S / ⇧⌘S"),
+    ("Command palette", "⇧⌘P"),
+    ("Recent files", "⌘P"),
+    ("Open link", "⌘-click"),
     ("Open", "⌘O"),
     ("Export as PDF", "⇧⌘E"),
     ("New window", "⌘N"),
@@ -19,13 +22,18 @@ const SHORTCUTS: [(&str, &str); 25] = [
     ("Bold / Italic", "⌘B / ⌘I"),
     ("Strikethrough", "⇧⌘X"),
     ("Link", "⌘K"),
+    ("Spelling on / off", "⇧⌘;"),
+    ("Spelling suggestions", "⌘;"),
+    ("Spelling language", "⌥⌘;"),
     ("Line break", "⇧⏎"),
     ("Nest / lift list item", "⇥ / ⇧⇥"),
     ("Zoom in / out", "⌘= / ⌘-"),
     ("Reset zoom", "⌘0"),
     ("Wider / narrower lines", "⌃⌘→ / ⌃⌘←"),
     ("Reset line width", "⌃⌘0"),
+    ("Preview", "⇧⌘V"),
     ("Focus mode", "⌘D"),
+    ("Typewriter scrolling", "⇧⌘T"),
     ("Status bar", "⌘/"),
     ("Full screen", "⌃⌘F"),
     ("Word left / right", "⌥← / ⌥→"),
@@ -36,6 +44,7 @@ const SHORTCUTS: [(&str, &str); 25] = [
 
 impl DocumentWindow {
     pub(super) fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.about_open = false;
         self.shortcuts_open = true;
         window.focus(&self.sheet_focus, cx);
         cx.notify();
@@ -43,7 +52,7 @@ impl DocumentWindow {
 
     fn hide_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts_open = false;
-        window.focus(&self.editor.read(cx).focus_handle(cx), cx);
+        self.focus_page(window, cx);
         cx.notify();
     }
 

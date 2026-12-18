@@ -1,0 +1,23 @@
+/* Osaka Jade over the export theme, for the preview in the app. */
+html { font-size: 16px; }
+body {
+  color: #c1c497;
+  background: #111c18;
+  font-size: 1rem;
+  line-height: 1.65;
+  max-width: var(--column);
+  margin: 0 auto;
+  padding: 24px 24px 120px;
+}
+h1, h2 { border-bottom-color: #23372b; }
+h6 { color: #81b8a8; }
+a { color: #509475; }
+code { background: #23372b; }
+pre { background: #23372b; }
+pre code { background: none; }
+blockquote { color: #81b8a8; border-left-color: #32473b; }
+th, td { border-color: #32473b; }
+tr:nth-child(2n) td { background: #16261f; }
+hr { background: #32473b; }
+.footnote-definition { color: #81b8a8; }
+::selection { background: #32473b; color: #f7e8b2; }

@@ -79,7 +79,7 @@ impl DocumentWindow {
 
     fn close_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fonts.open = false;
-        window.focus(&self.editor.read(cx).focus_handle(cx), cx);
+        self.focus_page(window, cx);
         cx.notify();
     }
 

@@ -48,6 +48,10 @@ impl DocumentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Matches are shown in the editor.
+        if self.preview.is_some() {
+            self.toggle_preview(window, cx);
+        }
         self.find.open = true;
         self.find.replacing |= replacing;
         let query = self.find.query.clone();
@@ -57,12 +61,12 @@ impl DocumentWindow {
         cx.notify();
     }
 
-    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find.open = false;
         self.find.replacing = false;
         self.find.pending = None;
         self.editor.update(cx, |e, cx| e.set_search(None, None, cx));
-        window.focus(&self.editor.read(cx).focus_handle(cx), cx);
+        self.focus_page(window, cx);
         cx.notify();
     }
 
