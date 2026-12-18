@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0-rc1 (2026-12-18)
+## 0.1.0 (2026-12-18)
 
 ### Added
 - Command palette, spelling, auto-pairs, preview, About and MIT license
