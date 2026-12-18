@@ -20,4 +20,4 @@ git commit -m "Release v$version"
 git tag -a "v$version" -m "Nagi $version"
 
 echo "Tagged v$version. Review it, then publish with:"
-echo "  git push origin main v$version"
+echo "  git push --atomic origin main v$version"

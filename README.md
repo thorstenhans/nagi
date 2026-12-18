@@ -69,7 +69,7 @@ Set `NAGI_STATE_DIR` to use another folder. The design is described in
 
 ```bash
 scripts/release.sh 0.2.0     # bumps the version, writes CHANGELOG.md, commits, tags
-git push origin main v0.2.0  # starts the Release workflow
+git push --atomic origin main v0.2.0  # starts the Release workflow
 ```
 
 The workflow checks, builds and packages the app and leaves a **draft** GitHub
